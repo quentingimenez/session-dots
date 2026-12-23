@@ -1,0 +1,15 @@
+{
+  "name": "session-dots",
+  "version": "0.10.0",
+  "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "codeRoot": {
+      "type": "directory",
+      "title": "Code folder",
+      "description": "The folder whose repositories are scanned for branches and pull requests",
+      "default": "~/code"
+    }
+  }
+}

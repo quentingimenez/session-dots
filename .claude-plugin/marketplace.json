@@ -1,0 +1,5 @@
+{
+  "name": "session-dots-local",
+  "owner": { "name": "quentingimenez" },
+  "plugins": [{ "name": "session-dots", "source": "./" }]
+}
