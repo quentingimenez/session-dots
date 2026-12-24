@@ -1,7 +1,8 @@
 // What the pill draws and where the pointer lands on it: plain functions shared by
 // the hooks module, the Client module that draws the pill, and the tests.
 
-import type { BranchRef, PrRef, SessionRef } from '../types'
+import type { BranchRef, PrRef, RepoRef, SessionRef } from '../types'
+import type { Texts } from './texts'
 
 /** One line of a counter's hover list; `sessionId` '' when it opens nothing. */
 export type Entry = { label: string; sessionId: string }
@@ -16,7 +17,8 @@ export type PillItem = {
   entries: Entry[]
 }
 
-export type PillProps = { items: PillItem[] }
+/** The counters, and the two backgrounds of a hover list: its own and that of its line under the pointer. */
+export type PillProps = { items: PillItem[]; listBackground: string; listHighlight: string }
 
 /** The counter whose list is open, and the line of that list under the pointer. */
 export type PillState = { hovered: string | null; row?: number | null }
@@ -117,56 +119,94 @@ export function repoOf(cwd: string, root: string) {
   return c.slice(r.length + 1).split('/')[0] ?? ''
 }
 
+/** Where repositories are: those the last scan found, and the code folders it searched. */
+export type Places = { repos: readonly RepoRef[]; roots: readonly string[] }
+
 /**
- * The sessions of `repo` working on `head`: a worktree session on that branch, or a
- * session whose PR is `prNumber`. A session in the repository's own folder carries no
- * branch, and whatever is checked out there says nothing of which session made it:
- * such a session is tied by its PR number alone.
+ * The repository a folder is in: the scanned one that holds it, the deepest when
+ * several do. A folder in none of them (no scan yet, a value stored before 0.11.0, which
+ * lists no repository, or a folder that is no repository) is named as it always was: by
+ * its first folder under a code folder.
  */
-function sessionsOn(rows: readonly SessionRef[], root: string, repo: string, head: string, prNumber = 0) {
+export function repoAt(cwd: string, places: Places): RepoRef | null {
+  const folder = norm(cwd)
+  let found: RepoRef | null = null
+  for (const repo of places.repos) {
+    const path = norm(repo.path)
+    if (folder !== path && !folder.startsWith(`${path}/`)) continue
+    if (found === null || path.length > norm(found.path).length) found = repo
+  }
+  if (found !== null) return found
+  for (const root of places.roots) {
+    const name = repoOf(cwd, root)
+    if (name !== '') return { name, path: `${root}/${name}` }
+  }
+  return null
+}
+
+/**
+ * The sessions working on `head` in the repository of `ref`: a worktree session on that
+ * branch, or a session whose PR is `prNumber`. A session in the repository's own folder
+ * carries no branch, and whatever is checked out there says nothing of which session
+ * made it: such a session is tied by its PR number alone.
+ */
+function sessionsOn(
+  rows: readonly SessionRef[],
+  places: Places,
+  ref: { repo: string; path?: string },
+  head: string,
+  prNumber = 0,
+) {
+  // A value stored before 0.11.0 names its repository and no folder: the repository was
+  // found right under the one code folder of then.
+  const path = norm(ref.path ?? `${places.roots[0]}/${ref.repo}`)
   return rows.filter(row => {
-    if (repoOf(row.cwd, root).toLowerCase() !== repo.toLowerCase()) return false
+    const at = repoAt(row.cwd, places)
+    if (at === null || norm(at.path) !== path) return false
     if (prNumber > 0 && row.prNumber === prNumber) return true
     return row.branch !== '' && row.branch === head
   })
 }
 
-/**
- * The entries of the branches with work not on main and no open PR: tied by worktree
- * branch alone. A repository whose scan failed is counted nowhere, so it is named here
- * instead of vanishing without a word.
- */
+/** The entries of the branches with work not on the default branch and no open PR: tied by worktree branch alone. */
 export function branchEntries(
   branches: readonly BranchRef[],
   rows: readonly SessionRef[],
-  root: string,
-  failedRepos: readonly string[] = [],
+  places: Places,
+  texts: Texts,
 ): Entry[] {
-  const found = branches.flatMap(b => {
+  return branches.flatMap(b => {
     const name = `${b.repo}/${b.name}`
-    const on = sessionsOn(rows, root, b.repo, b.name)
-    if (on.length === 0) return [{ label: clip(`${name} · aucune session`), sessionId: '' }]
+    const on = sessionsOn(rows, places, b, b.name)
+    if (on.length === 0) return [{ label: clip(`${name} · ${texts.noSession}`), sessionId: '' }]
     return on.map(s => ({ label: clip(`${name} · ${s.title}`), sessionId: s.id }))
   })
-  return [...found, ...failedRepos.map(repo => ({ label: clip(`${repo} · scan impossible`), sessionId: '' }))]
 }
 
-export function prEntries(prs: readonly PrRef[], rows: readonly SessionRef[], root: string): Entry[] {
+/**
+ * The entries of the repositories whose scan failed: counted nowhere, they are named
+ * instead of vanishing without a word.
+ */
+export function failedEntries(failedRepos: readonly string[], texts: Texts): Entry[] {
+  return failedRepos.map(repo => ({ label: clip(`${repo} · ${texts.scanFailed}`), sessionId: '' }))
+}
+
+export function prEntries(prs: readonly PrRef[], rows: readonly SessionRef[], places: Places, texts: Texts): Entry[] {
   return prs.flatMap(pr => {
     const name = `${pr.repo} #${pr.number}`
-    const found = sessionsOn(rows, root, pr.repo, pr.head, pr.number)
-    if (found.length === 0) return [{ label: clip(`${name} ${pr.title} · aucune session`), sessionId: '' }]
+    const found = sessionsOn(rows, places, pr, pr.head, pr.number)
+    if (found.length === 0) return [{ label: clip(`${name} ${pr.title} · ${texts.noSession}`), sessionId: '' }]
     return found.map(s => ({ label: clip(`${name} · ${s.title}`), sessionId: s.id }))
   })
 }
 
 /** The entries of the sessions in `state`, each named by its repository when it has one. */
-export function stateEntries(rows: readonly SessionRef[], state: string, root: string): Entry[] {
+export function stateEntries(rows: readonly SessionRef[], state: string, places: Places, texts: Texts): Entry[] {
   return rows
     .filter(row => row.state === state)
     .map(row => {
-      const repo = repoOf(row.cwd, root)
-      const title = row.title || 'sans titre'
+      const repo = repoAt(row.cwd, places)?.name ?? ''
+      const title = row.title || texts.untitled
       return { label: clip(repo ? `${repo} · ${title}` : title), sessionId: row.id }
     })
 }

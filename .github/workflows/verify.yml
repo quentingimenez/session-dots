@@ -14,8 +14,12 @@ concurrency:
 
 jobs:
   verify:
-    # The mod runs on Windows alone, and its tests read Windows paths.
-    runs-on: windows-latest
+    # The mod runs on the three systems, and its tests read paths as each one spells them.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

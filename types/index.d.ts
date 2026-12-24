@@ -26,9 +26,29 @@ export type Counts = {
   error: string | null
 }
 
-export type BranchRef = { repo: string; name: string }
+/**
+ * A repository the scan found: its name, which is its path under its code folder
+ * (`repo`, or `org/repo` when the search goes deeper), and its folder, slashes forward.
+ */
+export type RepoRef = { name: string; path: string }
 
-export type PrRef = { repo: string; number: number; head: string; title: string }
+export type BranchRef = {
+  /** The repository's name. */
+  repo: string
+  name: string
+  /** The repository's folder. Absent before 0.11.0, when one code folder was scanned one level deep. */
+  path?: string
+}
+
+export type PrRef = {
+  /** The repository's name. */
+  repo: string
+  number: number
+  head: string
+  title: string
+  /** The repository's folder. Absent before 0.11.0. */
+  path?: string
+}
 
 export type Branches = {
   /** Local branches whose code is not on their repository's default branch. */
@@ -38,12 +58,20 @@ export type Branches = {
   /** The same branches, split. Absent in values stored before 0.4.0. */
   items?: BranchRef[]
   /**
-   * My open PRs not yet merged. Absent in values stored before 0.4.0; before 0.10.2 a
-   * collaborator's were held too.
+   * The open PRs the `prScope` setting counts, not yet merged. Absent in values stored
+   * before 0.4.0; before 0.10.2 a collaborator's were held too, and from then to 0.11.0
+   * mine alone.
    */
   openPrs?: PrRef[]
-  /** Repositories whose scan failed, left out of the count. Absent before 0.8.0. */
+  /**
+   * Repositories whose scan failed, left out of the count, and from 0.11.0 the code
+   * folders that could not be read. Absent before 0.8.0.
+   */
   failedRepos?: string[]
+  /** Every repository found under the code folders, scanned or not. Absent before 0.11.0. */
+  repos?: RepoRef[]
+  /** How many times the scan ran gh. Absent before 0.11.0. */
+  ghCalls?: number
   /** Why the last scan failed, or null when it worked. */
   error: string | null
 }
