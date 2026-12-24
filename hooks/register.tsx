@@ -8,6 +8,8 @@ import type { PillItem } from './pill-model'
 const COUNTS = { plugin: 'session-dots', key: 'counts' } as const
 const counts = atom(COUNTS, null)
 const branches = atom({ plugin: 'session-dots', key: 'branches' } as const, null)
+/** How many times the pill's drawing has failed: each time it is drawn anew under another key. */
+const failures = atom({ plugin: 'session-dots', key: 'failures' } as const, 0)
 
 const SERVER = 'ccd_session_mgmt'
 const POLL_MS = 5000
@@ -25,6 +27,9 @@ const BLUE = '#3b82f6'
 const GREY = '#9ca3af'
 const PURPLE = '#a371f7'
 const GREEN = '#3fb950'
+/** The wait before a failed pill is drawn anew: this long the first time, doubled each time after. */
+const RETRY_MS = 5_000
+const RETRY_MAX_MS = 300_000
 /** Cells from the cell's start back to the right edge of the message box's last icon, on the desktop. */
 const RIGHT_INSET = 3.5
 
@@ -239,6 +244,19 @@ async function sharedScan($: EngineInterface, root: string): Promise<Branches | 
   return ((await $.store.get(SCAN_RESULT)) ?? null) as Branches | null
 }
 
+/**
+ * Whether a poll found what is already held, and so has nothing to write: every write draws
+ * the pill again, and the app fails a pill that leaves one draw unanswered for 2 s, as on a
+ * busy machine.
+ */
+const isHeld = (held: Counts | Branches | null, found: Counts | Branches | null) =>
+  JSON.stringify(held) === JSON.stringify(found)
+
+/** How long to wait before drawing the pill anew, after `earlier` failures before this one. */
+export function retryDelay(earlier: number): number {
+  return Math.min(RETRY_MS * 2 ** earlier, RETRY_MAX_MS)
+}
+
 /** The pill's counters, left to right; a counter at zero is left out. */
 export function pillItems(sessions: Counts | null, work: Branches | null, root: string): PillItem[] {
   const items: PillItem[] = []
@@ -312,7 +330,7 @@ export const register: Register = (on, options) => {
       } catch (err) {
         value = { needsInput: 0, unread: 0, error: String(err) }
       }
-      await update($, counts, () => value)
+      if (!isHeld(await read($, counts), value)) await update($, counts, () => value)
     }
 
     const pollBranches = async () => {
@@ -322,7 +340,7 @@ export const register: Register = (on, options) => {
       } catch (err) {
         value = failed(String(err))
       }
-      await update($, branches, () => value)
+      if (!isHeld(await read($, branches), value)) await update($, branches, () => value)
     }
 
     await poll()
@@ -331,6 +349,15 @@ export const register: Register = (on, options) => {
     void pollBranches()
     $.clock.every(POLL_MS, () => void pollBranches())
 
+    return next(e)
+  })
+
+  // A pill the app gave up on stays dead under its key until the mod is loaded again, even when
+  // the machine was only busy for a moment: another key draws a new one. Two windows failing
+  // together write the same count.
+  on('ui.fault', async ($, e, next) => {
+    const earlier = await read($, failures)
+    $.clock.after(retryDelay(earlier), () => void update($, failures, () => earlier + 1))
     return next(e)
   })
 
@@ -362,11 +389,12 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     const { Box, Client } = elements
+    const failed = await read($, failures)
 
     return (
       <Box width={0}>
         <Box position="absolute" anchor="above" right={RIGHT_INSET} bottom={0}>
-          <Client key="pill" module="./pill.tsx" props={{ items }} />
+          <Client key={failed === 0 ? 'pill' : `pill-${failed}`} module="./pill.tsx" props={{ items }} />
         </Box>
       </Box>
     )

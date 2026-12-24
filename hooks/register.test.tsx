@@ -2,7 +2,7 @@ import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 
-import { codeRoot, combineRepos, isOwnBranch, unmergedBranches } from './register'
+import { codeRoot, combineRepos, isOwnBranch, retryDelay, unmergedBranches } from './register'
 
 // The gutter the desktop gave in a real session: one column, room to float.
 const CELL = {
@@ -437,12 +437,12 @@ test('a value stored by an earlier version still draws', async ($, on) => {
   mock.env(on, { USERPROFILE: HOME })
   // What the previous version left in $.state survives the reload: no working count,
   // no session rows, branches with neither split names nor open PRs.
-  on('state.get', (_, e) => ({
-    value:
-      e.key === 'counts'
-        ? { value: { needsInput: 1, unread: 0, error: null }, version: 1 }
-        : { value: { count: 1, names: ['repoA/x'], error: null }, version: 1 },
-  }))
+  // Nothing else was written.
+  const left: Record<string, unknown> = {
+    counts: { needsInput: 1, unread: 0, error: null },
+    branches: { count: 1, names: ['repoA/x'], error: null },
+  }
+  on('state.get', (_, e) => ({ value: { value: left[e.key], version: e.key in left ? 1 : 0 } }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 2)).toEqual(['● 1', '⎇ 1'])
@@ -713,4 +713,106 @@ test('another code folder is scanned, and names its sessions', { options: { code
   await ui.pointer({ type: 'move', x: 1, y: 0 })
   expect(await texts(ui, 3)).toEqual(['En cours', 'repoA · Moved', '● 1'])
   await ui.unmount()
+})
+
+test('a poll that finds nothing new does not draw the pill again', async ($, on) => {
+  let draws = 0
+  on('ui.render', { component: 'BesidePrompt' }, (_, e, next) => {
+    draws += 1
+    return next(e)
+  })
+  const rows = [{ state: 'unread' }]
+  const clock = await start($, on, rows, newHost())
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await texts(ui, 3)).toEqual(['● 1', '⎇ 1', '↑ 1'])
+
+  // Each draw is one more the app wants answered within 2 s, however busy the machine is.
+  draws = 0
+  for (let i = 0; i < 12; i++) await clock.advance(5_000)
+  await tick()
+  expect(draws).toBe(0)
+
+  // A change still shows at the next poll.
+  rows.push({ state: 'unread' })
+  await clock.advance(5_000)
+  await tick()
+  expect(await shown(ui)).toEqual(['● 2', '⎇ 1', '↑ 1'])
+  await ui.unmount()
+})
+
+// A list of this many branches passes the size a drawing may have: hovering its counter
+// fails the pill for real, with the same `ui.fault` as a draw the app got no answer to.
+const HUGE = {
+  ...SHARED,
+  count: 900,
+  names: [],
+  items: Array.from({ length: 900 }, (_, i) => ({ repo: 'repoC', name: `b${i}` })),
+}
+
+/** The counters of the pill drawn now, whatever its key, or null while it is dead. */
+async function alive(ui: {
+  findAll: (q: { type: 'Client' } | { type: 'Text'; in: string }) => Promise<{ key?: string; text: string }[]>
+}) {
+  const [client] = await ui.findAll({ type: 'Client' })
+  if (!client?.key) return null
+  try {
+    const found = await ui.findAll({ type: 'Text', in: client.key })
+    return { key: client.key, texts: found.map(t => t.text.replace(/⠀/g, ' ')).filter(t => t.trim() !== '') }
+  } catch {
+    return null
+  }
+}
+
+for (const surface of ['desktop', 'terminal'] as const) {
+  test(`a pill whose drawing failed comes back by itself, later each time (${surface})`, async ($, on) => {
+    const clock = await start($, on, [], newHost({ store: { 'scan-started': NOW, 'scan-result': HUGE } }))
+    await clock.settle()
+    const ui = await $.ui.mount({ ...CELL, surface })
+    const fail = async (key: string) => {
+      await ui.pointer({ type: 'move', x: 0, y: 0, in: key })
+      expect(await alive(ui)).toBe(null)
+    }
+
+    const first = await alive(ui)
+    expect(first?.texts).toEqual(['⎇ 900'])
+    await fail(first!.key)
+    await clock.advance(4_999)
+    expect(await alive(ui)).toBe(null)
+    await clock.advance(1)
+    const second = await alive(ui)
+    expect(second?.texts).toEqual(['⎇ 900'])
+
+    // A pill that fails every time is not drawn again in a loop: the wait doubles.
+    await fail(second!.key)
+    await clock.advance(9_999)
+    expect(await alive(ui)).toBe(null)
+    await clock.advance(1)
+    expect((await alive(ui))?.texts).toEqual(['⎇ 900'])
+    await ui.unmount()
+  })
+}
+
+test('one stall that fails the pill in two windows counts as one failure', async ($, on) => {
+  const clock = await start($, on, [], newHost({ store: { 'scan-started': NOW, 'scan-result': HUGE } }))
+  await clock.settle()
+  const windows = [await $.ui.mount({ ...CELL, surface: 'desktop' }), await $.ui.mount({ ...CELL, surface: 'desktop' })]
+  for (const ui of windows) await ui.pointer({ type: 'move', x: 0, y: 0 })
+  await clock.advance(5_000)
+  const keys: string[] = []
+  for (const ui of windows) {
+    const pill = await alive(ui)
+    expect(pill?.texts).toEqual(['⎇ 900'])
+    keys.push(pill!.key)
+  }
+  expect(keys[0]).toBe(keys[1])
+
+  // The second failure waits 10 s, not the 20 s of a third.
+  await windows[0]!.pointer({ type: 'move', x: 0, y: 0 })
+  await clock.advance(10_000)
+  expect((await alive(windows[0]!))?.texts).toEqual(['⎇ 900'])
+  for (const ui of windows) await ui.unmount()
+})
+
+test('the wait before a failed pill is drawn again doubles up to five minutes', () => {
+  expect([0, 1, 2, 5, 6, 7, 5000].map(retryDelay)).toEqual([5_000, 10_000, 20_000, 160_000, 300_000, 300_000, 300_000])
 })
