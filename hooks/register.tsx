@@ -120,7 +120,7 @@ export function isOwnBranch(authorEmails: string, me: string): boolean {
   return authorEmails.split('\n').some(line => line.trim().toLowerCase() === mine)
 }
 
-type GhPr = { number: number; headRefName: string; title: string; author?: { is_bot?: boolean } }
+type GhPr = { number: number; headRefName: string; title: string; author?: { login?: string } }
 
 const failed = (error: string): Branches => ({ count: 0, names: [], error })
 
@@ -152,8 +152,11 @@ export function combineRepos(scans: readonly { repo: string; scan: RepoScan }[])
   return { count: items.length, names, items, openPrs, failedRepos, error: null }
 }
 
-/** One repository's branches with work and no PR, and its open PRs; `null` on failure. */
-async function scanRepo($: EngineInterface, repo: string, cwd: string): Promise<RepoScan> {
+/**
+ * One repository's branches with work and no PR, and the open PRs of `login`, the account
+ * gh is signed in to; `null` on failure.
+ */
+async function scanRepo($: EngineInterface, repo: string, cwd: string, login: string): Promise<RepoScan> {
   const items: BranchRef[] = []
   const openPrs: PrRef[] = []
 
@@ -177,9 +180,10 @@ async function scanRepo($: EngineInterface, repo: string, cwd: string): Promise<
   if (open.exitCode !== 0) return null
   const openHeads = new Set<string>()
   for (const pr of JSON.parse(open.stdout) as GhPr[]) {
-    // A branch with an open PR, a bot's included, is the green counter's business, not the purple's.
+    // A branch with an open PR, whoever opened it, is not the purple counter's business.
     openHeads.add(pr.headRefName)
-    if (pr.author?.is_bot) continue
+    // The green counter is for my PRs: not a collaborator's, a bot's, or one with no author.
+    if (pr.author?.login !== login) continue
     openPrs.push({ repo, number: pr.number, head: pr.headRefName, title: pr.title })
   }
 
@@ -207,6 +211,11 @@ async function scanRepo($: EngineInterface, repo: string, cwd: string): Promise<
 async function scanBranches($: EngineInterface, root: string): Promise<Branches> {
   const scans: { repo: string; scan: RepoScan }[] = []
   const entries = await $.fs.list(root)
+  // The account gh is signed in to is the same in every repository: asked once a scan.
+  // Without it nobody's PRs can be told from mine, and a count would be a guess.
+  const who = await $.process.run(['gh', 'api', 'user', '--jq', '.login'])
+  if (who.exitCode !== 0) return failed('gh could not name its account')
+  const login = who.stdout.trim()
   for (const entry of entries) {
     if (entry.kind !== 'dir') continue
     const repo = entry.name
@@ -215,7 +224,7 @@ async function scanBranches($: EngineInterface, root: string): Promise<Branches>
     // A repository that throws is as failed as one whose command came back non-zero.
     let scan: RepoScan = null
     try {
-      scan = await scanRepo($, repo, cwd)
+      scan = await scanRepo($, repo, cwd, login)
     } catch {
       scan = null
     }
