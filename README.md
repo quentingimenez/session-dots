@@ -50,6 +50,61 @@ result. Each scan runs `gh` once to learn your account, then once or twice per r
 `scan impossible` next to a repository means that one of its `git` or `gh` commands failed. When
 every repository shows it, check the quota with `gh api rate_limit`.
 
+## Updating every open session
+
+Installed as above, the mod is a copy made at install time. A new version reaches a session
+through `claude plugin update`, then `/reload-plugins` typed in that session: one session at a
+time.
+
+To update all the open sessions at once, with none restarted, have them load the mod from a
+clone that they watch.
+
+1. Clone the repository outside your code folder, so that the mod does not count the clone:
+
+   ```
+   git clone https://github.com/quentingimenez/session-dots.git $HOME/.claude/mods/session-dots
+   ```
+
+2. Name the clone in the `env` block of `~/.claude/settings.json`:
+
+   ```json
+   {
+     "env": {
+       "CLAUDE_CODE_PLUGIN_DIRS": "~/.claude/mods/session-dots",
+       "CLAUDE_CODE_PLUGIN_DIR_WATCH": "1"
+     }
+   }
+   ```
+
+3. Restart the sessions once: a session reads these two variables when it starts.
+
+Each session then loads the mod from the clone, in place of an installed copy of the same name,
+and loads it again whenever a file of the mod changes there. The clone has its own setting: if
+you had changed `codeRoot`, set it again in `/config`.
+
+From a checkout of this repository, the clone included:
+
+```
+npm run reload
+```
+
+It fast-forwards the clone to its upstream branch. Each session that watches the clone then
+loads the new version by itself: within about half a minute, or at the end of its turn if it is
+busy. A version that fails to load leaves the previous one running.
+
+```
+npm run reload -- --force
+```
+
+It does the same, then has the sessions load the mod again even when there was nothing new. For
+that it adds a line at the end of the clone's `plugin.json` for two seconds, then puts the file
+back as it was.
+
+The command finds the clone through `CLAUDE_CODE_PLUGIN_DIRS`, in the environment or else in
+`~/.claude/settings.json`. It discards nothing: a clone with local changes, or one that cannot
+fast-forward, stops it before a file moves. It cannot see the sessions: one that started before
+step 2 keeps its version until it restarts.
+
 ## Development
 
 ```
@@ -57,7 +112,8 @@ npm run verify
 ```
 
 It validates the mod and runs its tests with the Claude Code version named in `package.json`,
-fetched through `npx`. CI runs the same command on every pull request.
+fetched through `npx`, then runs the tests of `npm run reload` with `node --test`. CI runs the
+same command on every pull request.
 
 ## License
 
