@@ -1,9 +1,12 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, PluginOptions, Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
-import type { BranchRef, Branches, Counts, PrRef, SessionRef } from '../types'
-import { branchEntries, prEntries, stateEntries } from './pill-model'
-import type { PillItem } from './pill-model'
+import type { BranchRef, Branches, Counts, PrRef, RepoRef, SessionRef } from '../types'
+import { branchEntries, failedEntries, prEntries, stateEntries } from './pill-model'
+import type { PillItem, Places } from './pill-model'
+import { scanSignature, settingsFrom } from './settings'
+import type { Counter, PrScope, Settings } from './settings'
+import { TEXTS } from './texts'
 
 const COUNTS = { plugin: 'session-dots', key: 'counts' } as const
 const counts = atom(COUNTS, null)
@@ -12,21 +15,12 @@ const branches = atom({ plugin: 'session-dots', key: 'branches' } as const, null
 const failures = atom({ plugin: 'session-dots', key: 'failures' } as const, 0)
 
 const SERVER = 'ccd_session_mgmt'
-const POLL_MS = 5000
-/**
- * Git is local and cheap, GitHub is not: its hourly quota is the account's, so branches
- * and PRs are scanned once a minute for all the open sessions together, not once each.
- */
-const SCAN_PERIOD_MS = 60_000
 /** In the store the sessions share: when the last scan started, whoever made it. */
 const SCAN_STARTED = 'scan-started'
 /** In the store the sessions share: what the last finished scan found. */
 const SCAN_RESULT = 'scan-result'
-const YELLOW = '#e5b400'
-const BLUE = '#3b82f6'
-const GREY = '#9ca3af'
-const PURPLE = '#a371f7'
-const GREEN = '#3fb950'
+/** In the store the sessions share: the settings the last scan was claimed with (`scanSignature`). */
+const SCAN_SETTINGS = 'scan-settings'
 /** The wait before a failed pill is drawn anew: this long the first time, doubled each time after. */
 const RETRY_MS = 5_000
 const RETRY_MAX_MS = 300_000
@@ -34,16 +28,29 @@ const RETRY_MAX_MS = 300_000
 const RIGHT_INSET = 3.5
 
 /**
- * The folder whose child repositories are scanned, from the `codeRoot` setting: a leading
- * `~` is the home folder, slashes are forward, none is left at the end.
+ * One code folder as the `codeRoot` setting names it: a leading `~` is the home folder,
+ * slashes are forward, none is left at the end.
  */
 export function codeRoot(setting: string, home: string): string {
   const path = /^~(?=$|[\\/])/.test(setting) ? home + setting.slice(1) : setting
   return path.replace(/\\/g, '/').replace(/\/+$/, '')
 }
 
-async function rootFolder($: EngineInterface, options: PluginOptions): Promise<string> {
-  return codeRoot(String(options.codeRoot), (await $.env.get('USERPROFILE')) ?? '~')
+/** The code folders, from the `codeRoot` setting: what it names between `;`, none twice. */
+export function codeRoots(setting: string, home: string): string[] {
+  const roots: string[] = []
+  for (const entry of setting.split(';')) {
+    if (entry.trim() === '') continue
+    const root = codeRoot(entry.trim(), home)
+    if (!roots.includes(root)) roots.push(root)
+  }
+  return roots
+}
+
+/** The code folders of this machine: home is `USERPROFILE` on Windows, `HOME` elsewhere. */
+async function codeFolders($: EngineInterface, s: Settings): Promise<string[]> {
+  const home = (await $.env.get('USERPROFILE')) || (await $.env.get('HOME')) || '~'
+  return codeRoots(s.codeRoot, home)
 }
 
 type Row = {
@@ -111,16 +118,38 @@ export function unmergedBranches(
 
 /**
  * Whether a branch is mine: at least one of its own commits (`git log --format=%ae
- * <base>..<branch>`) carries my address. A collaborator's branch checked out locally
- * has none. With no address of mine configured nothing is hidden.
+ * <base>..<branch>`) carries one of my addresses, the repository's `user.email` and
+ * those of the `myEmails` setting. A collaborator's branch checked out locally has
+ * none. With no address of mine known nothing is hidden.
  */
-export function isOwnBranch(authorEmails: string, me: string): boolean {
-  const mine = me.trim().toLowerCase()
-  if (mine === '') return true
-  return authorEmails.split('\n').some(line => line.trim().toLowerCase() === mine)
+export function isOwnBranch(authorEmails: string, mine: readonly string[]): boolean {
+  const known = mine.map(address => address.trim().toLowerCase()).filter(address => address !== '')
+  if (known.length === 0) return true
+  return authorEmails.split('\n').some(line => known.includes(line.trim().toLowerCase()))
 }
 
-type GhPr = { number: number; headRefName: string; title: string; author?: { login?: string } }
+type GhPr = { number: number; headRefName: string; title: string; author?: { login?: string; is_bot?: boolean } }
+
+/**
+ * Whether an open pull request is the green counter's, as the `prScope` setting has it;
+ * `login` is the account gh is signed in to.
+ */
+export function isCountedPr(author: GhPr['author'], scope: PrScope, login: string): boolean {
+  if (scope === 'all') return true
+  // One gh names no author for is not known to be a bot's.
+  if (scope === 'not-bots') return author?.is_bot !== true
+  // Mine: not a collaborator's, a bot's, or one with no author.
+  return author?.login === login
+}
+
+/**
+ * Whether the `ignoreRepos` setting leaves out a repository, or a folder on the way to
+ * one: it is named there, or lies under a folder named there.
+ */
+export function isIgnored(name: string, ignored: readonly string[]): boolean {
+  const lower = name.toLowerCase()
+  return ignored.some(entry => lower === entry || lower.startsWith(`${entry}/`))
+}
 
 const failed = (error: string): Branches => ({ count: 0, names: [], error })
 
@@ -152,11 +181,78 @@ export function combineRepos(scans: readonly { repo: string; scan: RepoScan }[])
   return { count: items.length, names, items, openPrs, failedRepos, error: null }
 }
 
+/** The gh calls one scan has made: GitHub's hourly quota is spent on these. */
+type GhCount = { calls: number }
+
+/** Runs gh, in a repository's folder when one is given, and counts the call. */
+function gh($: EngineInterface, count: GhCount, args: readonly string[], cwd?: string) {
+  count.calls += 1
+  return $.process.run(['gh', ...args], cwd === undefined ? undefined : { cwd })
+}
+
+/** Folders that hold no repository of mine worth the search: hidden ones and dependencies. */
+const isUnsearched = (name: string) => name.startsWith('.') || name === 'node_modules'
+
 /**
- * One repository's branches with work and no PR, and the open PRs of `login`, the account
- * gh is signed in to; `null` on failure.
+ * The repositories under the code folders, down to the depth the `scanDepth` setting
+ * allows and less those `ignoreRepos` leaves out, each named by its path under its code
+ * folder; and the code folders that could not be read. A repository is searched no
+ * further, and neither is a hidden folder or `node_modules`.
  */
-async function scanRepo($: EngineInterface, repo: string, cwd: string, login: string): Promise<RepoScan> {
+async function findRepos(
+  $: EngineInterface,
+  roots: readonly string[],
+  s: Settings,
+): Promise<{ repos: RepoRef[]; unread: string[] }> {
+  const repos: RepoRef[] = []
+  const unread: string[] = []
+  // A code folder inside another names the same repositories: each counts once.
+  const add = (repo: RepoRef) => {
+    if (!repos.some(known => known.path === repo.path)) repos.push(repo)
+  }
+  const search = async (folder: string, prefix: string, level: number): Promise<void> => {
+    for (const entry of await $.fs.list(folder)) {
+      if (entry.kind !== 'dir') continue
+      const name = `${prefix}${entry.name}`
+      if (isIgnored(name, s.ignoreRepos)) continue
+      const path = `${folder}/${entry.name}`
+      if (await $.fs.exists(`${path}/.git`)) {
+        add({ name, path })
+      } else if (level < s.scanDepth && !isUnsearched(entry.name)) {
+        // A folder below a code folder that cannot be read holds nothing to count.
+        await search(path, `${name}/`, level + 1).catch(() => undefined)
+      }
+    }
+  }
+  for (const root of roots) {
+    // A code folder that is itself a repository is that one repository.
+    if (await $.fs.exists(`${root}/.git`)) {
+      const name = root.slice(root.lastIndexOf('/') + 1)
+      if (!isIgnored(name, s.ignoreRepos)) add({ name, path: root })
+      continue
+    }
+    try {
+      await search(root, '', 1)
+    } catch {
+      unread.push(root)
+    }
+  }
+  return { repos, unread }
+}
+
+/**
+ * One repository's branches with work and no PR, and its open PRs that the settings
+ * count (`login` is the account gh is signed in to, asked for only when my PRs alone
+ * count); `null` on failure. A counter that is turned off costs none of its commands.
+ */
+async function scanRepo(
+  $: EngineInterface,
+  repo: RepoRef,
+  login: string,
+  s: Settings,
+  count: GhCount,
+): Promise<RepoScan> {
+  const cwd = repo.path
   const items: BranchRef[] = []
   const openPrs: PrRef[] = []
 
@@ -167,88 +263,121 @@ async function scanRepo($: EngineInterface, repo: string, cwd: string, login: st
   if (head.exitCode !== 0 || base === '') return { items, openPrs }
   const defaultBranch = base.replace(/^origin\//, '')
 
-  const refs = await $.process.run(
-    ['git', 'for-each-ref', `--format=%(refname:short) %(ahead-behind:${base})`, 'refs/heads'],
-    { cwd },
-  )
-  if (refs.exitCode !== 0) return null
+  // The local branches, each with its distance to the default branch; null when the branch
+  // counter is off, and no branch is read.
+  let refLines: string | null = null
+  if (s.show.branches) {
+    const refs = await $.process.run(
+      ['git', 'for-each-ref', `--format=%(refname:short) %(ahead-behind:${base})`, 'refs/heads'],
+      { cwd },
+    )
+    if (refs.exitCode !== 0) return null
+    refLines = refs.stdout
+  }
 
-  const open = await $.process.run(
-    ['gh', 'pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName,title,author'],
-    { cwd },
-  )
+  const open = await gh($, count, ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName,title,author'], cwd)
   if (open.exitCode !== 0) return null
   const openHeads = new Set<string>()
   for (const pr of JSON.parse(open.stdout) as GhPr[]) {
     // A branch with an open PR, whoever opened it, is not the purple counter's business.
     openHeads.add(pr.headRefName)
-    // The green counter is for my PRs: not a collaborator's, a bot's, or one with no author.
-    if (pr.author?.login !== login) continue
-    openPrs.push({ repo, number: pr.number, head: pr.headRefName, title: pr.title })
+    if (!isCountedPr(pr.author, s.prScope, login)) continue
+    openPrs.push({ repo: repo.name, path: cwd, number: pr.number, head: pr.headRefName, title: pr.title })
   }
+  if (refLines === null) return { items, openPrs }
 
   // GitHub is asked for merged PRs only where a branch has commits of its own and no open PR.
   const withoutPr = (names: string[]) => names.filter(name => !openHeads.has(name))
-  if (withoutPr(unmergedBranches(refs.stdout, [], defaultBranch)).length === 0) return { items, openPrs }
-  const merged = await $.process.run(
-    ['gh', 'pr', 'list', '--state', 'merged', '--limit', '200', '--json', 'headRefName'],
-    { cwd },
-  )
+  if (withoutPr(unmergedBranches(refLines, [], defaultBranch)).length === 0) return { items, openPrs }
+  const merged = await gh($, count, ['pr', 'list', '--state', 'merged', '--limit', '200', '--json', 'headRefName'], cwd)
   if (merged.exitCode !== 0) return null
   const mergedHeads = (JSON.parse(merged.stdout) as { headRefName: string }[]).map(p => p.headRefName)
-  // The repository's own address, as git would sign a commit there.
-  const me = (await $.process.run(['git', 'config', 'user.email'], { cwd })).stdout
-  for (const name of withoutPr(unmergedBranches(refs.stdout, mergedHeads, defaultBranch))) {
+  const candidates = withoutPr(unmergedBranches(refLines, mergedHeads, defaultBranch))
+  if (s.branchScope === 'all') {
+    return { items: candidates.map(name => ({ repo: repo.name, path: cwd, name })), openPrs }
+  }
+  // My addresses: the repository's own, as git would sign a commit there, and those set.
+  const mine = [(await $.process.run(['git', 'config', 'user.email'], { cwd })).stdout, ...s.myEmails]
+  for (const name of candidates) {
     const log = await $.process.run(['git', 'log', '--format=%ae', `${base}..${name}`], { cwd })
     if (log.exitCode !== 0) return null
-    if (!isOwnBranch(log.stdout, me)) continue
-    items.push({ repo, name })
+    if (!isOwnBranch(log.stdout, mine)) continue
+    items.push({ repo: repo.name, path: cwd, name })
   }
   return { items, openPrs }
 }
 
-/** Scans every git repository directly under `root`, one broken one apart. */
-async function scanBranches($: EngineInterface, root: string): Promise<Branches> {
-  const scans: { repo: string; scan: RepoScan }[] = []
-  const entries = await $.fs.list(root)
-  // The account gh is signed in to is the same in every repository: asked once a scan.
-  // Without it nobody's PRs can be told from mine, and a count would be a guess.
-  const who = await $.process.run(['gh', 'api', 'user', '--jq', '.login'])
-  if (who.exitCode !== 0) return failed('gh could not name its account')
-  const login = who.stdout.trim()
-  for (const entry of entries) {
-    if (entry.kind !== 'dir') continue
-    const repo = entry.name
-    const cwd = `${root}/${repo}`
-    if (!(await $.fs.exists(`${cwd}/.git`))) continue
+/** Scans every repository under the code folders, one broken one apart. */
+async function scanBranches($: EngineInterface, roots: readonly string[], s: Settings): Promise<Branches> {
+  const count: GhCount = { calls: 0 }
+  const { repos, unread } = await findRepos($, roots, s)
+  // With both counters off the repositories are still found, to name the sessions by
+  // them, and neither git nor gh is run.
+  if (!s.show.branches && !s.show.prs) return { ...combineRepos([]), repos, ghCalls: 0 }
+  // A code folder that cannot be read is named like a repository that cannot be scanned.
+  const scans: { repo: string; scan: RepoScan }[] = unread.map(root => ({ repo: root, scan: null }))
+  let login = ''
+  if (s.show.prs && s.prScope === 'mine') {
+    // The account gh is signed in to is the same in every repository: asked once a scan.
+    // Without it nobody's PRs can be told from mine, and a count would be a guess.
+    const who = await gh($, count, ['api', 'user', '--jq', '.login'])
+    if (who.exitCode !== 0) return { ...failed('gh could not name its account'), repos, ghCalls: count.calls }
+    login = who.stdout.trim()
+  }
+  for (const repo of repos) {
     // A repository that throws is as failed as one whose command came back non-zero.
     let scan: RepoScan = null
     try {
-      scan = await scanRepo($, repo, cwd, login)
+      scan = await scanRepo($, repo, login, s, count)
     } catch {
       scan = null
     }
-    scans.push({ repo, scan })
+    scans.push({ repo: repo.name, scan })
   }
-  return combineRepos(scans)
+  return { ...combineRepos(scans), repos, ghCalls: count.calls }
 }
 
 /**
- * Whether this session is to make the scan now: a period has passed since the last one
- * started, and no other session claimed this one first. A session closed in the middle
- * of its scan holds nothing up: the next period is claimed like any other.
+ * How long after a scan starts the next one is due: the wait the `scanSeconds` setting
+ * names, or longer when the last scan made so many gh calls that scanning at that pace
+ * would pass the `ghCallsPerHour` setting. GitHub's hourly quota is the account's, shared
+ * with everything else the person does with gh.
  */
-async function claimScan($: EngineInterface): Promise<boolean> {
+export function scanPeriodMs(s: Settings, lastCalls: number): number {
+  const wait = s.scanSeconds * 1000
+  if (s.ghCallsPerHour <= 0) return wait
+  return Math.max(wait, Math.ceil((lastCalls * 3_600_000) / s.ghCallsPerHour))
+}
+
+/**
+ * Whether this session is to make the scan now: `periodMs` has passed since the last one
+ * started, or `mayForce` and the last one was made with other settings; and no other
+ * session claimed this one first. A session closed in the middle of its scan holds
+ * nothing up: the next period is claimed like any other.
+ *
+ * The settings of the scan are written before the claim, so of the sessions one change in
+ * /config reloads together, those that come after the first find them current and do not
+ * scan.
+ */
+async function claimScan($: EngineInterface, periodMs: number, signature: string, mayForce: boolean): Promise<boolean> {
   const started = await $.store.get(SCAN_STARTED, { isVersioned: true })
   const now = await $.clock.now()
-  if (now - Number(started.value ?? 0) < SCAN_PERIOD_MS) return false
+  const isStale = mayForce && (await $.store.get(SCAN_SETTINGS)) !== signature
+  if (!isStale && now - Number(started.value ?? 0) < periodMs) return false
+  await $.store.set(SCAN_SETTINGS, signature)
   return (await $.store.set(SCAN_STARTED, now, { ifVersion: started.version })).isSet
 }
 
 /** What the last scan found, made by this session when one is due; null before the first. */
-async function sharedScan($: EngineInterface, root: string): Promise<Branches | null> {
-  if (await claimScan($)) {
-    await $.store.set(SCAN_RESULT, await scanBranches($, root).catch(err => failed(String(err))))
+async function sharedScan(
+  $: EngineInterface,
+  roots: readonly string[],
+  s: Settings,
+  mayForce: boolean,
+): Promise<Branches | null> {
+  const last = ((await $.store.get(SCAN_RESULT)) ?? null) as Branches | null
+  if (await claimScan($, scanPeriodMs(s, last?.ghCalls ?? 0), scanSignature(s), mayForce)) {
+    await $.store.set(SCAN_RESULT, await scanBranches($, roots, s).catch(err => failed(String(err))))
   }
   return ((await $.store.get(SCAN_RESULT)) ?? null) as Branches | null
 }
@@ -266,64 +395,100 @@ export function retryDelay(earlier: number): number {
   return Math.min(RETRY_MS * 2 ** earlier, RETRY_MAX_MS)
 }
 
-/** The pill's counters, left to right; a counter at zero is left out. */
-export function pillItems(sessions: Counts | null, work: Branches | null, root: string): PillItem[] {
+/**
+ * The pill's counters, left to right; a counter at zero, or one the settings turn off,
+ * is left out.
+ */
+export function pillItems(
+  sessions: Counts | null,
+  work: Branches | null,
+  s: Settings,
+  roots: readonly string[],
+): PillItem[] {
+  const texts = TEXTS[s.language]
   const items: PillItem[] = []
-  const plain = (key: string, color: string, text: string, isDim = false): PillItem => ({
+  const counter = (key: string, look: Counter, figure: string, isDim = false): PillItem => ({
     key,
-    color,
-    text,
+    color: s.look[look].color,
+    text: `${s.look[look].glyph} ${figure}`,
     isDim,
     title: '',
     entries: [],
   })
-  // A source that failed shows its question mark, so a blank pill means zero.
+  const places: Places = { repos: work?.repos ?? [], roots }
+  const rows = sessions?.rows ?? []
+  const dots = (
+    [
+      { key: 'needs-input', look: 'waiting', state: 'needs_input', title: texts.waiting, count: sessions?.needsInput ?? 0 },
+      { key: 'unread', look: 'unread', state: 'unread', title: texts.unread, count: sessions?.unread ?? 0 },
+      { key: 'working', look: 'working', state: 'working', title: texts.working, count: sessions?.working ?? 0 },
+    ] as const
+  ).filter(d => s.show[d.look])
+  // A source that failed shows its question mark, so a blank pill means zero; with no
+  // session counter left to draw, there is nothing the mark would stand for.
   if (sessions?.error) {
-    items.push(plain('sessions', GREY, '● ?', true))
-  } else if (sessions) {
-    const rows = sessions.rows ?? []
-    const dots = [
-      { key: 'needs-input', state: 'needs_input', title: 'En attente de réponse', color: YELLOW, count: sessions.needsInput },
-      { key: 'unread', state: 'unread', title: 'Terminées, pas encore lues', color: BLUE, count: sessions.unread },
-      { key: 'working', state: 'working', title: 'En cours', color: GREY, count: sessions.working ?? 0 },
-    ]
+    if (dots.length > 0) items.push(counter('sessions', 'working', '?', true))
+  } else {
     for (const d of dots) {
       if (d.count === 0) continue
       items.push({
-        ...plain(d.key, d.color, `● ${d.count}`),
+        ...counter(d.key, d.look, String(d.count)),
         title: d.title,
-        entries: stateEntries(rows, d.state, root),
+        entries: stateEntries(rows, d.state, places, texts),
       })
     }
   }
-  if (work?.error) {
-    items.push(plain('branches', PURPLE, '⎇ ?', true))
+  if (!work || (!s.show.branches && !s.show.prs)) return items
+  if (work.error) {
+    // The mark goes to the first counter the scan feeds that is still drawn.
+    items.push(s.show.branches ? counter('branches', 'branches', '?', true) : counter('open-prs', 'prs', '?', true))
     return items
   }
-  if (!work) return items
-  const rows = sessions?.rows ?? []
   const open = work.openPrs ?? []
-  const failedRepos = work.failedRepos ?? []
+  const unscanned = failedEntries(work.failedRepos ?? [], texts)
   // A repository that could not be scanned draws the counter even at zero, so its line
   // in the list is reachable rather than silently dropped.
-  if (work.count > 0 || failedRepos.length > 0) {
+  if (s.show.branches && (work.count > 0 || unscanned.length > 0)) {
     items.push({
-      ...plain('branches', PURPLE, `⎇ ${work.count}`),
-      title: 'Branches sans PR, pas sur main',
-      entries: branchEntries(work.items ?? [], rows, root, failedRepos),
+      ...counter('branches', 'branches', String(work.count)),
+      title: texts.branches,
+      entries: [...branchEntries(work.items ?? [], rows, places, texts), ...unscanned],
     })
   }
-  if (open.length > 0) {
+  // With the branch counter off, the PR counter is the one that names those repositories.
+  const underPrs = s.show.branches ? [] : unscanned
+  if (s.show.prs && (open.length > 0 || underPrs.length > 0)) {
     items.push({
-      ...plain('open-prs', GREEN, `↑ ${open.length}`),
-      title: 'PR ouvertes, pas encore mergées',
-      entries: prEntries(open, rows, root),
+      ...counter('open-prs', 'prs', String(open.length)),
+      title: texts.prs,
+      entries: [...prEntries(open, rows, places, texts), ...underPrs],
     })
   }
   return items
 }
 
+export type Platform = 'windows' | 'mac' | 'linux'
+
+/** The system that is not Windows, from the name it says to `uname`. */
+export function unixOf(uname: string): Platform {
+  return uname.trim() === 'Darwin' ? 'mac' : 'linux'
+}
+
+/** The system the mod runs on: Windows is known by its own variable, any other is asked its name. */
+async function platform($: EngineInterface): Promise<Platform> {
+  if ((await $.env.get('OS')) === 'Windows_NT') return 'windows'
+  return unixOf((await $.process.run(['uname'])).stdout)
+}
+
+/** The command that hands a link to the system, which opens it in the app registered for it. */
+export function opener(platform: Platform, link: string): string[] {
+  if (platform === 'windows') return ['explorer.exe', link]
+  return [platform === 'mac' ? 'open' : 'xdg-open', link]
+}
+
 export const register: Register = (on, options) => {
+  const settings = settingsFrom(options)
+
   on('session.start', async ($, e, next) => {
     const poll = async () => {
       let value: Counts
@@ -342,21 +507,28 @@ export const register: Register = (on, options) => {
       if (!isHeld(await read($, counts), value)) await update($, counts, () => value)
     }
 
+    // The first poll after the module loads is the one that may scan ahead of time, when
+    // the settings have changed since the last scan; the others keep to the period, so
+    // sessions set differently cannot take turns scanning at every poll.
+    let isFirst = true
     const pollBranches = async () => {
+      const mayForce = isFirst
+      isFirst = false
       let value: Branches | null
       try {
-        value = await sharedScan($, await rootFolder($, options))
+        value = await sharedScan($, await codeFolders($, settings), settings, mayForce)
       } catch (err) {
         value = failed(String(err))
       }
       if (!isHeld(await read($, branches), value)) await update($, branches, () => value)
     }
 
+    const pollMs = settings.pollSeconds * 1000
     await poll()
-    $.clock.every(POLL_MS, () => void poll())
+    $.clock.every(pollMs, () => void poll())
     // The scan may wait on the network: it never holds up the session's start.
     void pollBranches()
-    $.clock.every(POLL_MS, () => void pollBranches())
+    $.clock.every(pollMs, () => void pollBranches())
 
     return next(e)
   })
@@ -378,7 +550,7 @@ export const register: Register = (on, options) => {
     const rows = (await $.state.get(COUNTS)).value?.rows ?? []
     const row = rows.find(r => r.id === id)
     if (row && row.link.startsWith('claude://')) {
-      await $.process.run(['explorer.exe', row.link])
+      await $.process.run(opener(await platform($), row.link))
     }
     return next(e)
   })
@@ -387,7 +559,7 @@ export const register: Register = (on, options) => {
   // anchored just above the message box. The cell starts a little past the box's
   // right edge on the desktop, so RIGHT_INSET pulls the text back in line with it.
   on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
-    const items = pillItems(await read($, counts), await read($, branches), await rootFolder($, options))
+    const items = pillItems(await read($, counts), await read($, branches), settings, await codeFolders($, settings))
     if (items.length === 0) {
       return next(e)
     }
@@ -399,11 +571,12 @@ export const register: Register = (on, options) => {
     }
     const { Box, Client } = elements
     const failed = await read($, failures)
+    const props = { items, listBackground: settings.listBackground, listHighlight: settings.listHighlight }
 
     return (
       <Box width={0}>
         <Box position="absolute" anchor="above" right={RIGHT_INSET} bottom={0}>
-          <Client key={failed === 0 ? 'pill' : `pill-${failed}`} module="./pill.tsx" props={{ items }} />
+          <Client key={failed === 0 ? 'pill' : `pill-${failed}`} module="./pill.tsx" props={props} />
         </Box>
       </Box>
     )

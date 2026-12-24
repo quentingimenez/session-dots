@@ -12,7 +12,10 @@ at a glance which sessions and branches wait for you.
 | green `↑` | your open pull requests: those of the account `gh` is signed in to |
 
 Hover a counter to list what it counts, click a line to open its session. A counter at zero is
-hidden, and a `?` means its source could not be read. The texts of the lists are in French.
+hidden, and a `?` means its source could not be read.
+
+That is how it comes. Which counters are drawn, what they count, their colors and symbols, the
+language of the lists and how often GitHub is asked are all [settings](#settings).
 
 ## Install
 
@@ -30,24 +33,86 @@ claude plugin install session-dots --marketplace quentingimenez/session-dots
 
 ## Requirements
 
-- The Claude desktop app on Windows: the session counters read its session list, and a click
-  opens a session through `explorer.exe`.
 - Claude Code 2.1.356, the version it is tested with. The tests do not pass on 2.1.318.
-- `git`, and `gh` signed in to GitHub.
-- Your repositories directly under one folder: `~/code`, or the one you name.
+- The Claude desktop app, for the three session counters: they read its list of sessions, and
+  a click opens a session through `explorer.exe` on Windows, `open` on macOS and `xdg-open`
+  on Linux. Without the app, turn those three counters off: the two others work alone.
+- `git`, and `gh` signed in to GitHub, for the branch and pull request counters. With both
+  turned off neither is run.
+- Your repositories under one or several folders: `~/code`, or those you name.
 
-## Setting
+The mod is written and used on Windows. macOS and Linux are covered by its tests, which CI
+runs on the three systems, and not by daily use.
 
-`codeRoot`, "Code folder": the folder whose repositories are scanned for branches and pull
-requests, `~/code` when not set. Change it in `/config`.
+## Settings
+
+Change them in `/config`. Every one has a default, so none has to be set.
+
+### What is scanned
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `codeRoot` | `~/code` | The folders whose repositories are scanned, separated by `;`. A leading `~` is your home folder. A folder that is itself a repository counts as that one repository |
+| `scanDepth` | `1` | How many levels under each folder are searched for repositories, 1 to 4. With 2, `~/code/org/repo` is found and listed as `org/repo`. A repository is not searched further down, and neither is a hidden folder or `node_modules`. Each level adds folder reads to every scan |
+| `ignoreRepos` | none | Repositories that are not scanned, separated by `;`: a name as the lists show it (`repo`, `org/repo`), or a folder of repositories (`org`) |
+
+### What is counted
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `prScope` | `mine` | `mine`: the open pull requests of the account `gh` is signed in to. `not-bots`: everyone's but bots'. `all`: every open pull request |
+| `branchScope` | `mine` | `mine`: the branches that hold a commit of yours. `all`: every local branch with commits of its own and no pull request |
+| `myEmails` | none | Commit addresses that are yours besides each repository's `user.email`, separated by `;`: a GitHub noreply address, a work and a personal one |
+| `showWaiting` `showUnread` `showWorking` `showBranches` `showPrs` | on | Draws each counter, or not |
+
+### How often
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `scanSeconds` | `60` | The shortest wait between two scans of the repositories, 10 at least |
+| `ghCallsPerHour` | `1000` | The most `gh` calls the scans may make in an hour. `0` sets no limit |
+| `pollSeconds` | `5` | How often the list of sessions is read, 1 at least |
+
+### How it looks
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `language` | `en` | The language of the lists: `en` or `fr` |
+| `waitingColor` `unreadColor` `workingColor` `branchesColor` `prsColor` | `#e5b400` `#3b82f6` `#9ca3af` `#a371f7` `#3fb950` | Each counter's color: a hex color, or a key of your theme such as `warning` or `success` |
+| `waitingGlyph` `unreadGlyph` `workingGlyph` `branchesGlyph` `prsGlyph` | `●` `●` `●` `⎇` `↑` | Each counter's symbol, one to four characters |
+| `listBackground` | `inverseText` | The background of the hover list, a hex color or a key of your theme |
+| `listHighlight` | `subtle` | The background of the list's line under the pointer |
+
+A value the mod cannot read (a color that is neither a hex color nor one word, a number out
+of its range, a symbol of five characters) falls back to its default or to the nearest bound.
 
 ## GitHub quota
 
-GitHub's hourly quota belongs to the account, not to a session. All the open sessions therefore
-share one scan a minute through the mod's store: one session claims it, the others show its
-result. Each scan runs `gh` once to learn your account, then once or twice per repository.
+GitHub's hourly quota, about 5,000 requests for a signed-in account, belongs to the account
+and not to a session: it is shared with everything else you do with `gh`. All the open
+sessions therefore share one scan through the mod's store: one session claims it, the others
+show its result.
 
-`scan impossible` next to a repository means that one of its `git` or `gh` commands failed. When
+A scan runs `gh`:
+
+- once to learn your account, when `prScope` is `mine` and the pull request counter is on;
+- once per repository that has a default branch on `origin`, to list its open pull requests;
+- once more per repository where a local branch has commits of its own and no open pull
+  request, to tell the branches whose pull request was merged.
+
+With 20 repositories that is 20 to 41 calls a scan, so 1,200 to 2,460 an hour at one scan a
+minute. `ghCallsPerHour` keeps it lower: each scan counts its calls, and the wait before the
+next one grows until that pace holds. At the default of 1,000 an hour, 20 repositories are
+scanned every 72 to 148 seconds.
+
+To spend less:
+
+- raise `scanSeconds`, or lower `ghCallsPerHour`;
+- name the repositories you do not work in under `ignoreRepos`;
+- turn the branch counter off (no second call per repository), or both counters off (no call
+  at all).
+
+`scan failed` next to a repository means that one of its `git` or `gh` commands failed. When
 every repository shows it, check the quota with `gh api rate_limit`.
 
 ## Updating every open session
@@ -79,8 +144,8 @@ clone that they watch.
 3. Restart the sessions once: a session reads these two variables when it starts.
 
 Each session then loads the mod from the clone, in place of an installed copy of the same name,
-and loads it again whenever a file of the mod changes there. The clone has its own setting: if
-you had changed `codeRoot`, set it again in `/config`.
+and loads it again whenever a file of the mod changes there. The clone has its own settings:
+those you had changed, set them again in `/config`.
 
 From a checkout of this repository, the clone included:
 
@@ -113,7 +178,7 @@ npm run verify
 
 It validates the mod and runs its tests with the Claude Code version named in `package.json`,
 fetched through `npx`, then runs the tests of `npm run reload` with `node --test`. CI runs the
-same command on every pull request.
+same command on every pull request, on Windows, Linux and macOS.
 
 ## License
 

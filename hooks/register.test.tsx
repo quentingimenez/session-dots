@@ -1,8 +1,25 @@
+import type { PluginOptions } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
+import type { Branches, Counts } from '../types'
+import { repoAt } from './pill-model'
 
-import { codeRoot, combineRepos, isOwnBranch, retryDelay, unmergedBranches } from './register'
+import {
+  codeRoot,
+  codeRoots,
+  combineRepos,
+  isCountedPr,
+  isIgnored,
+  isOwnBranch,
+  opener,
+  pillItems,
+  retryDelay,
+  scanPeriodMs,
+  unixOf,
+  unmergedBranches,
+} from './register'
+import { scanSignature, settingsFrom } from './settings'
 
 // The gutter the desktop gave in a real session: one column, room to float.
 const CELL = {
@@ -109,59 +126,225 @@ const ran = (stdout: string, exitCode = 0) => ({
   value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
 })
 
+type System = 'windows' | 'mac' | 'linux'
+
+/** The home folder of each system the host can stand for. */
+const HOMES: Record<System, string> = { windows: HOME, mac: '/Users/me', linux: '/home/me' }
+
 /**
- * Two repositories under the code folder, a plain folder and a file:
+ * Two repositories under every folder listed, a plain folder and a file:
  * repoA (default main, main checked out) has a branch with my open PR #12's work, one
  * squash-merged, one with nothing of its own, one with a collaborator's open PR, a bot's
  * open PR and one gh names no author for; repoB (default master, wip checked out) has
  * unpushed work on master, which is not counted, and wip, with work and no PR.
- * gh is signed in as `me`.
+ * gh is signed in as `me`. A repository named otherwise, in a `tree`, is like repoB.
+ *
+ * git and gh answer as the real ones do for what the mod asks of them: `gh pr list`
+ * hands back the fields asked for, of thirty pull requests at most unless told how many;
+ * `git for-each-ref` lists the refs under the pattern given, in the format given.
  */
 type Host = {
+  /** The system the host stands for: Windows when left out. */
+  system?: System
+  /** The environment, when it is not the system's usual one. */
+  env?: Record<string, string>
   ghFails?: boolean
+  /** gh fails in this repository alone. */
+  ghFailsIn?: 'A' | 'B'
+  /** gh is not installed: it cannot be started at all. */
+  ghMissing?: boolean
+  /** `git for-each-ref` fails in this repository alone. */
+  refsFailIn?: 'A' | 'B'
+  /** repoA has this many more open PRs of mine, after its usual four. */
+  moreOpen?: number
+  /** In repoA, this many PRs were merged after the one of feat/squashed. */
+  mergedSince?: number
   /** gh lists pull requests, and cannot say which account it is signed in to. */
   whoFails?: boolean
-  /** The variable that names the home folder is unset. */
+  /** No variable names the home folder. */
   homeless?: boolean
   /** The code folder cannot be read. */
   listFails?: boolean
   quiet?: boolean
+  /** The addresses `git log` prints for a branch's own commits: mine when left out. */
+  authors?: string
+  /**
+   * The folders under each folder, by its path, for the tests that look deeper than one
+   * level; a folder it does not name cannot be read.
+   */
+  tree?: Record<string, string[]>
+  /** With `tree`, the folders that are repositories. */
+  gitDirs?: string[]
   /** What the store the sessions share holds at the start; null when the test answers it itself. */
   store?: Record<string, unknown> | null
   ghCalls: string[]
+  /** The git commands run, as `<repo>:<subcommand>`. */
+  gitCalls: string[]
+  /** The links handed to the system, and the commands they were handed to. */
   opened: string[]
+  openedWith: string[]
   /** The folders listed for repositories, slashes forward. */
   listed: string[]
+  /** Every `.git` looked for, slashes forward. */
+  probed: string[]
+  /** What the account was asked for with, each time: 'none' when in no folder. */
+  accountInit: string[]
   /** The folders git and gh ran in, slashes forward. */
   ranIn: Set<string>
+  /** How many times the list of sessions was asked for. */
+  sessionCalls: number
+}
+
+/**
+ * A path as the tests write it, whatever the system the tests run on made of it: the
+ * engine hands paths over in the platform's spelling, and reads another platform's
+ * absolute path as a relative one.
+ */
+function spelled(host: Host, path: string) {
+  const p = path.replace(/\\/g, '/')
+  if ((host.system ?? 'windows') === 'windows') {
+    // Linux and macOS put the working folder before `C:/…`.
+    const drive = p.search(/[A-Za-z]:\//)
+    return drive > 0 ? p.slice(drive) : p
+  }
+  // Windows puts the working folder's drive before `/home/…`.
+  return p.replace(/^[A-Za-z]:(?=\/)/, '')
+}
+
+const dir = (name: string) => ({ name, kind: 'dir' as const, size: 0, mtimeMs: 0, isLink: false })
+
+type Pr = { number: number; headRefName: string; title: string; author?: { login: string; is_bot: boolean } }
+
+const ME = { login: 'me', is_bot: false }
+
+/** repoA's pull requests in a state, the most recent first, as gh lists them. */
+function prsOfA(host: Host, state: string): Pr[] {
+  if (state === 'merged') {
+    const since = Array.from({ length: host.mergedSince ?? 0 }, (_, i) => ({ number: 900 - i, headRefName: `old/${i}`, title: `Old ${i}`, author: ME }))
+    return [...since, { number: 11, headRefName: 'feat/squashed', title: 'Squashed', author: ME }]
+  }
+  if (host.quiet) return []
+  const more = Array.from({ length: host.moreOpen ?? 0 }, (_, i) => ({ number: 100 + i, headRefName: `more/${i}`, title: `More ${i}`, author: ME }))
+  return [
+    { number: 12, headRefName: 'feat/open', title: 'Open work', author: ME },
+    { number: 13, headRefName: 'bump', title: 'Bump', author: { login: 'app/dependabot', is_bot: true } },
+    // A collaborator's PR, on a branch I have locally with a commit of mine.
+    { number: 14, headRefName: 'feat/theirs', title: 'Their work', author: { login: 'other', is_bot: false } },
+    { number: 15, headRefName: 'orphan', title: 'Orphan' },
+    ...more,
+  ]
+}
+
+/**
+ * What `gh pr list` answers, as gh does: the fields `--json` names, of thirty pull
+ * requests at most when `--limit` does not say; a table that is no JSON when `--json` is
+ * left out; a failure for a command, a flag or a field it does not know.
+ */
+function ghPrList(argv: readonly string[], prs: readonly Pr[]) {
+  if (argv[1] !== 'pr' || argv[2] !== 'list') return ran('', 1)
+  const flags = new Map<string, string>()
+  for (let i = 3; i < argv.length; i += 2) {
+    const flag = argv[i] ?? ''
+    const value = argv[i + 1] ?? ''
+    if (!['--state', '--limit', '--json'].includes(flag) || value === '') return ran('', 1)
+    flags.set(flag, value)
+  }
+  const limit = Number(flags.get('--limit') ?? 30)
+  if (!Number.isInteger(limit) || limit < 1) return ran('', 1)
+  const listed = prs.slice(0, limit)
+  const json = flags.get('--json')
+  if (json === undefined) return ran(listed.map(pr => `${pr.number}\t${pr.title}\t${pr.headRefName}`).join('\n'))
+  const fields = json.split(',')
+  if (fields.some(field => !['number', 'headRefName', 'title', 'author'].includes(field))) return ran('', 1)
+  return ran(JSON.stringify(listed.map(pr => Object.fromEntries(fields.filter(f => f in pr).map(f => [f, pr[f as keyof Pr]])))))
+}
+
+type Head = readonly [name: string, ahead: number, behind: number]
+
+/**
+ * What `git for-each-ref` prints, as git does: every ref when no pattern is given, the
+ * remote's too, each in the format asked for, or in git's own when none is; a failure
+ * when the format measures against a commit that is not there.
+ */
+function forEachRef(argv: readonly string[], heads: readonly Head[], base: string) {
+  const format = argv.find(arg => arg.startsWith('--format='))?.slice('--format='.length)
+  const patterns = argv.slice(2).filter(arg => !arg.startsWith('--'))
+  const refs = [
+    ...heads.map(([name, ahead, behind]) => ({ full: `refs/heads/${name}`, short: name, ahead, behind })),
+    { full: `refs/remotes/${base}`, short: base, ahead: 0, behind: 0 },
+    { full: 'refs/remotes/origin/elsewhere', short: 'origin/elsewhere', ahead: 5, behind: 0 },
+  ]
+  const against = format === undefined ? null : /%\(ahead-behind:([^)]*)\)/.exec(format)
+  if (against && against[1] !== base) return ran('', 128)
+  const listed = patterns.length === 0 ? refs : refs.filter(ref => patterns.some(p => p !== '' && ref.full.startsWith(p)))
+  const line = (ref: (typeof refs)[number]) =>
+    format === undefined
+      ? `0000000 commit\t${ref.full}`
+      : format.replace('%(refname:short)', ref.short).replace(/%\(ahead-behind:[^)]*\)/, `${ref.ahead} ${ref.behind}`)
+  return ran(listed.map(ref => `${line(ref)}\n`).join(''))
+}
+
+const HEADS: Record<'A' | 'B', readonly Head[]> = {
+  A: [
+    ['main', 0, 0],
+    ['feat/open', 2, 0],
+    ['feat/squashed', 1, 3],
+    ['feat/done', 0, 4],
+    ['feat/theirs', 1, 0],
+  ],
+  B: [
+    ['master', 1, 0],
+    ['wip', 3, 0],
+  ],
 }
 
 function fakeHost(on: Parameters<TestBody>[1], host: Host) {
-  mock.env(on, host.homeless ? {} : { USERPROFILE: HOME })
-  on('fs.list', (_, e) => (host.listed.push(e.path.replace(/\\/g, '/')), host.listFails) ? { deny: 'no such folder' } : ({
-    value: [
-      { name: 'repoA', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
-      { name: 'repoB', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
-      { name: 'plain', kind: 'dir', size: 0, mtimeMs: 0, isLink: false },
-      { name: 'notes.txt', kind: 'file', size: 1, mtimeMs: 0, isLink: false },
-    ],
-  }))
-  // The engine hands paths over in the platform's spelling: backslashes on Windows.
-  on('fs.exists', (_, e) => ({ value: /repo[AB][\\/]\.git$/.test(e.path) }))
+  const system = host.system ?? 'windows'
+  const usual: Record<string, string> =
+    system === 'windows' ? { USERPROFILE: HOMES.windows, OS: 'Windows_NT' } : { HOME: HOMES[system] }
+  mock.env(on, host.env ?? (host.homeless ? {} : usual))
+  on('fs.list', (_, e) => {
+    const path = spelled(host, e.path)
+    host.listed.push(path)
+    if (host.listFails) return { deny: 'no such folder' }
+    if (host.tree) {
+      const folders = host.tree[path]
+      return folders ? { value: folders.map(dir) } : { deny: 'no such folder' }
+    }
+    return {
+      value: [dir('repoA'), dir('repoB'), dir('plain'), { name: 'notes.txt', kind: 'file', size: 1, mtimeMs: 0, isLink: false }],
+    }
+  })
+  on('fs.exists', (_, e) => {
+    const path = spelled(host, e.path)
+    host.probed.push(path)
+    if (host.gitDirs) return { value: path.endsWith('/.git') && host.gitDirs.includes(path.slice(0, -'/.git'.length)) }
+    return { value: /repo[AB]\/\.git$/.test(path) }
+  })
   on('process.run', (_, e) => {
-    const repo = (e.init?.cwd ?? '').endsWith('repoA') ? 'A' : 'B'
+    const cwd = spelled(host, e.init?.cwd ?? '')
+    const repo = cwd.endsWith('repoA') ? 'A' : 'B'
     const [cmd, sub] = e.argv
-    if (cmd === 'explorer.exe') {
+    if (cmd === 'uname') {
+      // Windows has no uname: the command cannot be started there.
+      if (system === 'windows') return { deny: 'uname is no command of this system' }
+      return ran(system === 'mac' ? 'Darwin\n' : 'Linux\n')
+    }
+    if (cmd === 'explorer.exe' || cmd === 'open' || cmd === 'xdg-open') {
+      host.openedWith.push(cmd)
       host.opened.push(e.argv[1] ?? '')
       return ran('', 1)
     }
+    if (cmd === 'gh' && host.ghMissing) return { deny: 'gh is not installed' }
     // The account is the same in every repository: asked outside them all.
     if (cmd === 'gh' && sub === 'api') {
       host.ghCalls.push('user')
+      host.accountInit.push(e.init === undefined ? 'none' : JSON.stringify(e.init))
       const isAsked = e.argv.join(' ') === 'gh api user --jq .login'
       return isAsked && !host.ghFails && !host.whoFails ? ran('me\n') : ran('', 1)
     }
-    host.ranIn.add((e.init?.cwd ?? '').replace(/\\/g, '/'))
+    host.ranIn.add(cwd)
+    if (cmd === 'git') host.gitCalls.push(`${repo}:${sub}`)
     if (cmd === 'git' && sub === 'symbolic-ref') {
       return ran(repo === 'A' ? 'origin/main\n' : 'origin/master\n')
     }
@@ -169,49 +352,46 @@ function fakeHost(on: Parameters<TestBody>[1], host: Host) {
       return ran(repo === 'A' ? 'main\n' : 'wip\n')
     }
     if (cmd === 'git' && sub === 'for-each-ref') {
-      if (host.quiet) return ran(repo === 'A' ? 'main 0 0\n' : 'master 0 0\n')
-      return ran(
-        repo === 'A'
-          ? 'main 0 0\nfeat/open 2 0\nfeat/squashed 1 3\nfeat/done 0 4\nfeat/theirs 1 0\n'
-          : 'master 1 0\nwip 3 0\n',
-      )
+      if (host.refsFailIn === repo) return ran('', 128)
+      // A quiet repository has its default branch alone, with nothing of its own.
+      const heads = host.quiet ? HEADS[repo].slice(0, 1).map(([name]): Head => [name, 0, 0]) : HEADS[repo]
+      return forEachRef(e.argv, heads, repo === 'A' ? 'origin/main' : 'origin/master')
     }
-    if (cmd === 'git' && sub === 'config') return ran('me@example.com\n')
-    if (cmd === 'git' && sub === 'log') return ran('me@example.com\n')
+    // The one name the mod reads with `git config <name>` is set; no other is.
+    if (cmd === 'git' && sub === 'config') return e.argv[2] === 'user.email' ? ran('me@example.com\n') : ran('', 1)
+    if (cmd === 'git' && sub === 'log') return ran(host.authors ?? 'me@example.com\n')
     if (cmd === 'gh') {
-      const state = e.argv[e.argv.indexOf('--state') + 1]
+      const state = e.argv[e.argv.indexOf('--state') + 1] ?? ''
       host.ghCalls.push(`${repo}:${state}`)
-      if (host.ghFails) return ran('', 1)
-      if (state === 'merged') return ran(repo === 'A' ? '[{"headRefName":"feat/squashed"}]' : '[]')
-      if (host.quiet || repo === 'B') return ran('[]')
-      return ran(
-        JSON.stringify([
-          { number: 12, headRefName: 'feat/open', title: 'Open work', author: { login: 'me', is_bot: false } },
-          { number: 13, headRefName: 'bump', title: 'Bump', author: { login: 'app/dependabot', is_bot: true } },
-          // A collaborator's PR, on a branch I have locally with a commit of mine.
-          { number: 14, headRefName: 'feat/theirs', title: 'Their work', author: { login: 'other', is_bot: false } },
-          { number: 15, headRefName: 'orphan', title: 'Orphan' },
-        ]),
-      )
+      if (host.ghFails || host.ghFailsIn === repo) return ran('', 1)
+      if (state !== 'open' && state !== 'merged') return ran('', 1)
+      return ghPrList(e.argv, repo === 'A' ? prsOfA(host, state) : [])
     }
     return ran('', 1)
   })
 }
 
+type Found = { key?: string; props: Record<string, unknown>; text: string }
+type Ui = {
+  findAll: (q: { type: string; in?: string }) => Promise<Found[]>
+  pointer: (e: { type: 'move' | 'leave'; x: number; y: number }) => Promise<unknown>
+}
+
 // The pill is drawn by the Client keyed "pill": a search names it to look inside.
-type Ui = { findAll: (q: { type: 'Text'; in: 'pill' }) => Promise<{ text: string }[]> }
 const Q = { type: 'Text', in: 'pill' } as const
 
 const tick = () =>
   new Promise(r => (globalThis as unknown as { setTimeout: (f: () => void, ms: number) => void }).setTimeout(() => r(null), 10))
 
-/** Waits until the drawing holds `want` texts (or a second has passed), then answers them. */
+// The pill draws its blanks as U+2800 (see the test on drawn cells): read them as spaces.
+const plain = (text: string) => text.replace(/⠀/g, ' ')
+
 /** The pill's words, its blank separators left out. */
 async function shown(ui: Ui) {
-  // The pill draws its blanks as U+2800 (see the test on drawn cells): read them as spaces.
-  return (await ui.findAll(Q)).map(t => t.text.replace(/⠀/g, ' ')).filter(t => t.trim() !== '')
+  return (await ui.findAll(Q)).map(t => plain(t.text)).filter(t => t.trim() !== '')
 }
 
+/** Waits until the drawing holds `want` texts (or a second has passed), then answers them. */
 async function texts(ui: Ui, want: number) {
   for (let i = 0; i < 100; i++) {
     const found = await shown(ui)
@@ -226,8 +406,39 @@ async function until(ok: () => boolean) {
   for (let i = 0; i < 100 && !ok(); i++) await tick()
 }
 
+/** Waits until the drawing reads `want` (or a second has passed), then answers what it reads. */
+async function settled(ui: Ui, want: string[]) {
+  for (let i = 0; i < 100; i++) {
+    if (JSON.stringify(await shown(ui)) === JSON.stringify(want)) break
+    await tick()
+  }
+  return shown(ui)
+}
+
+/**
+ * What the hover list of the nth counter reads, title first, in a pill that draws
+ * `counters`: any open list is closed first, so the counters start at cell 0 of row 0.
+ */
+async function listOf(ui: Ui, counters: string[], n: number, lines: number) {
+  await ui.pointer({ type: 'leave', x: 0, y: 0 })
+  await settled(ui, counters)
+  const x = counters.slice(0, n).reduce((cells, text) => cells + [...text].length + 1, 0)
+  await ui.pointer({ type: 'move', x, y: 0 })
+  return (await texts(ui, counters.length + 1 + lines)).slice(0, -counters.length)
+}
+
+/** The counters as drawn, each with its color. */
+async function colored(ui: Ui, want: number) {
+  await texts(ui, want)
+  const drawn = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
+  return drawn.map(t => [plain(t.text), t.props.color])
+}
+
 async function start($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], rows: unknown, host: Host) {
-  on('mcp.call', answer(rows))
+  on('mcp.call', () => {
+    host.sessionCalls += 1
+    return answer(rows)()
+  })
   const clock = mock.clock(on, { now: NOW })
   if (host.store !== null) mock.store(on, host.store)
   fakeHost(on, host)
@@ -236,7 +447,25 @@ async function start($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], ro
   return clock
 }
 
-const newHost = (more: Partial<Host> = {}): Host => ({ ghCalls: [], opened: [], listed: [], ranIn: new Set(), ...more })
+const newHost = (more: Partial<Host> = {}): Host => ({
+  ghCalls: [],
+  gitCalls: [],
+  opened: [],
+  openedWith: [],
+  listed: [],
+  probed: [],
+  accountInit: [],
+  ranIn: new Set(),
+  sessionCalls: 0,
+  ...more,
+})
+
+/** What a scan that started at `startedAt` left in the store, made with the settings of `options`. */
+const left = (result: unknown, startedAt: number, options: PluginOptions = {}) => ({
+  'scan-started': startedAt,
+  'scan-result': result,
+  'scan-settings': scanSignature(settingsFrom(options)),
+})
 
 test('a branch counts when it has its own commits and no merged PR', () => {
   const refs = 'main 0 0\nfeat/open 2 0\nfeat/squashed 1 3\nfeat/done 0 4\nfeat/closed 1 0\n'
@@ -247,18 +476,32 @@ test('the default branch never counts, even with unpushed commits', () => {
   expect(unmergedBranches('master 2 0\n', [], 'master')).toEqual([])
 })
 
-
 test("a branch whose own commits are all someone else's is not counted", () => {
   // `git log --format=%ae <base>..<branch>`: a collaborator's branch checked out locally.
-  expect(isOwnBranch('other@users.noreply.github.com\nother@users.noreply.github.com\n', 'me@example.com')).toBe(false)
+  expect(isOwnBranch('other@users.noreply.github.com\nother@users.noreply.github.com\n', ['me@example.com'])).toBe(false)
 })
 
 test('a branch with at least one commit of mine is counted, whatever the case of the address', () => {
-  expect(isOwnBranch('other@example.com\nMe@Example.com\n', 'me@example.com')).toBe(true)
+  expect(isOwnBranch('other@example.com\nMe@Example.com\n', ['me@example.com'])).toBe(true)
+  expect(isOwnBranch('other@example.com\nme@example.com\n', [' Me@Example.com\n'])).toBe(true)
+  // Lines that end as Windows ends them, or come padded.
+  expect(isOwnBranch('other@example.com\r\n me@example.com \r\n', ['me@example.com'])).toBe(true)
 })
 
 test('with no address of mine configured, no branch is hidden', () => {
-  expect(isOwnBranch('other@example.com\n', '')).toBe(true)
+  expect(isOwnBranch('other@example.com\n', [''])).toBe(true)
+  expect(isOwnBranch('other@example.com\n', [])).toBe(true)
+  expect(isOwnBranch('other@example.com\n', ['', ' \n'])).toBe(true)
+})
+
+test('a commit under any of my addresses makes the branch mine', () => {
+  const mine = ['me@example.com', '12+me@users.noreply.github.com']
+  expect(isOwnBranch('other@example.com\n12+me@users.noreply.github.com\n', mine)).toBe(true)
+  expect(isOwnBranch('other@example.com\n', mine)).toBe(false)
+  // The repository has no address of its own: the others still tell mine from theirs.
+  expect(isOwnBranch('other@example.com\n', ['', 'me@example.com'])).toBe(false)
+  // A commit with no address is nobody's.
+  expect(isOwnBranch('\n', ['me@example.com'])).toBe(false)
 })
 
 test('a repository whose scan failed is left out, the others still count', () => {
@@ -330,13 +573,18 @@ test('nothing is drawn when every counter is zero', async ($, on) => {
   await ui.unmount()
 })
 
-test('a failed session call shows a question mark', async ($, on) => {
+/** Starts a session whose list of sessions cannot be read. */
+async function startBlind($: Parameters<TestBody>[0], on: Parameters<TestBody>[1]) {
   on('mcp.call', () => ({ value: { content: [], isError: true } }))
   mock.clock(on, { now: NOW })
   mock.store(on)
   fakeHost(on, newHost({ quiet: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+}
+
+test('a failed session call shows a question mark', async ($, on) => {
+  await startBlind($, on)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 1)).toEqual(['● ?'])
@@ -368,7 +616,12 @@ test('hovering the purple counter lists the branches without a PR and their sess
   await ui.pointer({ type: 'move', x: 1, y: 0 })
 
   // The session in repoB's own folder (s2) is not tied: only the worktree on wip is.
-  expect(await texts(ui, 4)).toEqual(['Branches sans PR, pas sur main', 'repoB/wip · Wip worktree', '⎇ 1', '↑ 1'])
+  expect(await texts(ui, 4)).toEqual([
+    'Branches with no PR, not on the default branch',
+    'repoB/wip · Wip worktree',
+    '⎇ 1',
+    '↑ 1',
+  ])
 
   // Leaving the pill takes the list away.
   await ui.pointer({ type: 'leave', x: 0, y: 0 })
@@ -393,6 +646,8 @@ test('clicking a line of the list opens its session', async ($, on) => {
 
   await until(() => host.opened.length > 0)
   expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_s6'])
+  // On Windows the link is handed to the shell, which asks nothing of any other system.
+  expect(host.openedWith).toEqual(['explorer.exe'])
   await ui.unmount()
 })
 
@@ -406,7 +661,7 @@ test("hovering the green counter lists my open PRs, not a collaborator's or a bo
 
   // Of repoA's four open PRs only #12 is the signed-in account's.
   // s4, repoB's worktree on a branch named like the PR's, is not tied to repoA's PR.
-  expect(await texts(ui, 4)).toEqual(['PR ouvertes, pas encore mergées', 'repoA #12 · Work on open', '⎇ 1', '↑ 1'])
+  expect(await texts(ui, 4)).toEqual(['Open PRs, not merged yet', 'repoA #12 · Work on open', '⎇ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -418,7 +673,7 @@ test('a session is tied to an open PR by its number alone', async ($, on) => {
   await ui.pointer({ type: 'move', x: 5, y: 0 })
 
   expect(await texts(ui, 5)).toEqual([
-    'PR ouvertes, pas encore mergées',
+    'Open PRs, not merged yet',
     'repoA #12 · Work on open',
     'repoA #12 · PR follow-up',
     '⎇ 1',
@@ -455,19 +710,73 @@ test('a post naming an unknown session opens nothing', async ($, on) => {
   await ui.unmount()
 })
 
+test('a session whose link is not the app\'s own is not opened', async ($, on) => {
+  const host = newHost()
+  const rows = [
+    { ...LINKED[0], link: 'https://example.com/claude://claude.ai/epitaxy/local_s1' },
+    { ...LINKED[4], link: '' },
+  ]
+  await start($, on, rows, host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 2)
+  await ui.post({ open: 'local_s1' })
+  await ui.post({ open: 'local_s6' })
+  for (let i = 0; i < 20; i++) await tick()
+  expect(host.opened).toEqual([])
+  await ui.unmount()
+})
+
 test('a value stored by an earlier version still draws', async ($, on) => {
   mock.env(on, { USERPROFILE: HOME })
   // What the previous version left in $.state survives the reload: no working count,
   // no session rows, branches with neither split names nor open PRs.
   // Nothing else was written.
-  const left: Record<string, unknown> = {
+  const stored: Record<string, unknown> = {
     counts: { needsInput: 1, unread: 0, error: null },
     branches: { count: 1, names: ['repoA/x'], error: null },
   }
-  on('state.get', (_, e) => ({ value: { value: left[e.key], version: e.key in left ? 1 : 0 } }))
+  on('state.get', (_, e) => ({ value: { value: stored[e.key], version: e.key in stored ? 1 : 0 } }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 2)).toEqual(['● 1', '⎇ 1'])
+  await ui.unmount()
+})
+
+test('what 0.10 stored is still tied to its sessions: a repository named, with no path', async ($, on) => {
+  mock.env(on, { USERPROFILE: HOME })
+  // 0.10.2 scanned one code folder, one level deep, and named a repository by its folder.
+  const stored: Record<string, unknown> = {
+    counts: {
+      needsInput: 0,
+      unread: 0,
+      working: 0,
+      rows: LINKED.map(row => ({
+        id: row.sessionId,
+        title: row.title,
+        cwd: row.cwd,
+        branch: row.branch ?? '',
+        prNumber: row.prNumber ?? 0,
+        state: row.state,
+        link: row.link,
+      })),
+      error: null,
+    },
+    branches: {
+      count: 1,
+      names: ['repoB/wip'],
+      items: [{ repo: 'repoB', name: 'wip' }],
+      openPrs: [{ repo: 'repoA', number: 12, head: 'feat/open', title: 'Open work' }],
+      failedRepos: [],
+      error: null,
+    },
+  }
+  on('state.get', (_, e) => ({ value: { value: stored[e.key], version: e.key in stored ? 1 : 0 } }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['⎇ 1', '↑ 1']
+  expect(await listOf(ui, pill, 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB/wip · Wip worktree'])
+  expect(await listOf(ui, pill, 1, 1)).toEqual(['Open PRs, not merged yet', 'repoA #12 · Work on open'])
   await ui.unmount()
 })
 
@@ -490,7 +799,7 @@ test('hovering each dot lists its sessions', async ($, on) => {
 
   await ui.pointer({ type: 'move', x: 1, y: 0 })
   expect(await texts(ui, 6)).toEqual([
-    'En attente de réponse',
+    'Waiting for an answer',
     'repoA · Ask first',
     'Ask second',
     '● 2',
@@ -500,10 +809,10 @@ test('hovering each dot lists its sessions', async ($, on) => {
   // The list grows up and left from the pill, which stays put on screen: with yellow's list
   // open (23 cells wide: its title and padding) the 11-cell pill starts at cell 12 of row 3.
   await ui.pointer({ type: 'move', x: 12 + 5, y: 3 })
-  expect(await texts(ui, 5)).toEqual(['Terminées, pas encore lues', 'repoB · Done', '● 2', '● 1', '● 1'])
-  // Blue's list is 28 cells wide, one line long: the pill starts at cell 17 of row 2.
-  await ui.pointer({ type: 'move', x: 17 + 9, y: 2 })
-  expect(await texts(ui, 5)).toEqual(['En cours', 'repoA · Busy', '● 2', '● 1', '● 1'])
+  expect(await texts(ui, 5)).toEqual(['Finished, not read yet', 'repoB · Done', '● 2', '● 1', '● 1'])
+  // Blue's list is 24 cells wide, one line long: the pill starts at cell 13 of row 2.
+  await ui.pointer({ type: 'move', x: 13 + 9, y: 2 })
+  expect(await texts(ui, 5)).toEqual(['At work', 'repoA · Busy', '● 2', '● 1', '● 1'])
   await ui.unmount()
 })
 
@@ -554,16 +863,16 @@ test('the blank between two counters keeps the open list', async ($, on) => {
   // Yellow's list open: the pill starts at cell 12 of row 3, its first blank at cell 15.
   await ui.pointer({ type: 'move', x: 12 + 3, y: 3 })
   for (let i = 0; i < 5; i++) await tick()
-  expect((await shown(ui))[0]).toBe('En attente de réponse')
+  expect((await shown(ui))[0]).toBe('Waiting for an answer')
   await ui.pointer({ type: 'move', x: 12 + 4, y: 3 })
-  expect(await texts(ui, 5)).toEqual(['Terminées, pas encore lues', 'repoB · Done', '● 2', '● 1', '● 1'])
+  expect(await texts(ui, 5)).toEqual(['Finished, not read yet', 'repoB · Done', '● 2', '● 1', '● 1'])
   await ui.unmount()
 })
 
-/** The lines of the open list drawn highlighted. */
-async function highlighted(ui: { findAll: (q: { type: 'Box'; in: 'pill' }) => Promise<{ props: Record<string, unknown>; text: string }[]> }) {
+/** The boxes of the pill drawn on `color`: their texts. */
+async function drawnOn(ui: Ui, color: string) {
   const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
-  return boxes.filter(b => b.props.backgroundColor === '#3a3a3a').map(b => b.text)
+  return boxes.filter(b => b.props.backgroundColor === color).map(b => b.text)
 }
 
 test('the line of the list under the pointer is highlighted, and it alone', async ($, on) => {
@@ -573,21 +882,21 @@ test('the line of the list under the pointer is highlighted, and it alone', asyn
   await texts(ui, 3)
   await ui.pointer({ type: 'move', x: 1, y: 0 })
   await texts(ui, 6)
-  expect(await highlighted(ui)).toEqual([])
+  expect(await drawnOn(ui, 'subtle')).toEqual([])
 
   // Rows 1 and 2 are yellow's two lines, under its title.
   await ui.pointer({ type: 'move', x: 1, y: 2 })
   for (let i = 0; i < 5; i++) await tick()
-  expect(await highlighted(ui)).toEqual(['Ask second'])
+  expect(await drawnOn(ui, 'subtle')).toEqual(['Ask second'])
   await ui.pointer({ type: 'move', x: 1, y: 1 })
   for (let i = 0; i < 5; i++) await tick()
-  expect(await highlighted(ui)).toEqual(['repoA · Ask first'])
+  expect(await drawnOn(ui, 'subtle')).toEqual(['repoA · Ask first'])
 
   // Back on the pill (row 3, from cell 12), the list stays and no line is lit.
   await ui.pointer({ type: 'move', x: 12 + 1, y: 3 })
   for (let i = 0; i < 5; i++) await tick()
-  expect((await shown(ui))[0]).toBe('En attente de réponse')
-  expect(await highlighted(ui)).toEqual([])
+  expect((await shown(ui))[0]).toBe('Waiting for an answer')
+  expect(await drawnOn(ui, 'subtle')).toEqual([])
   await ui.unmount()
 })
 
@@ -608,7 +917,7 @@ const openCalls = (host: Host) => host.ghCalls.filter(c => c === 'A:open').lengt
 const whoCalls = (host: Host) => host.ghCalls.filter(c => c === 'user').length
 
 test("a session shows another session's recent scan without asking GitHub", async ($, on) => {
-  const host = newHost({ store: { 'scan-started': NOW - 59_999, 'scan-result': SHARED } })
+  const host = newHost({ store: left(SHARED, NOW - 59_999) })
   const clock = await start($, on, [], host)
   await clock.settle()
 
@@ -619,7 +928,7 @@ test("a session shows another session's recent scan without asking GitHub", asyn
 })
 
 test('a scan a minute old is made again', async ($, on) => {
-  const host = newHost({ store: { 'scan-started': NOW - 60_000, 'scan-result': SHARED } })
+  const host = newHost({ store: left(SHARED, NOW - 60_000) })
   await start($, on, [], host)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
@@ -651,7 +960,7 @@ test('sessions started together scan once between them', async ($, on) => {
 test("another session's scan shows at the next poll, not a minute later", async ($, on) => {
   // Another session has started the scan and not finished it.
   const host = newHost({ store: null })
-  const held: Record<string, unknown> = { 'scan-started': NOW }
+  const held: Record<string, unknown> = { 'scan-started': NOW, 'scan-settings': scanSignature(settingsFrom({})) }
   on('store.get', (_, e) => ({ value: held[e.key], version: 1 }))
   const clock = await start($, on, [], host)
   await clock.settle()
@@ -736,7 +1045,7 @@ test('another code folder is scanned, and names its sessions', { options: { code
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await texts(ui, 1)
   await ui.pointer({ type: 'move', x: 1, y: 0 })
-  expect(await texts(ui, 3)).toEqual(['En cours', 'repoA · Moved', '● 1'])
+  expect(await texts(ui, 3)).toEqual(['At work', 'repoA · Moved', '● 1'])
   await ui.unmount()
 })
 
@@ -782,7 +1091,7 @@ async function alive(ui: {
   if (!client?.key) return null
   try {
     const found = await ui.findAll({ type: 'Text', in: client.key })
-    return { key: client.key, texts: found.map(t => t.text.replace(/⠀/g, ' ')).filter(t => t.trim() !== '') }
+    return { key: client.key, texts: found.map(t => plain(t.text)).filter(t => t.trim() !== '') }
   } catch {
     return null
   }
@@ -790,7 +1099,7 @@ async function alive(ui: {
 
 for (const surface of ['desktop', 'terminal'] as const) {
   test(`a pill whose drawing failed comes back by itself, later each time (${surface})`, async ($, on) => {
-    const clock = await start($, on, [], newHost({ store: { 'scan-started': NOW, 'scan-result': HUGE } }))
+    const clock = await start($, on, [], newHost({ store: left(HUGE, NOW) }))
     await clock.settle()
     const ui = await $.ui.mount({ ...CELL, surface })
     const fail = async (key: string) => {
@@ -818,7 +1127,7 @@ for (const surface of ['desktop', 'terminal'] as const) {
 }
 
 test('one stall that fails the pill in two windows counts as one failure', async ($, on) => {
-  const clock = await start($, on, [], newHost({ store: { 'scan-started': NOW, 'scan-result': HUGE } }))
+  const clock = await start($, on, [], newHost({ store: left(HUGE, NOW) }))
   await clock.settle()
   const windows = [await $.ui.mount({ ...CELL, surface: 'desktop' }), await $.ui.mount({ ...CELL, surface: 'desktop' })]
   for (const ui of windows) await ui.pointer({ type: 'move', x: 0, y: 0 })
@@ -840,4 +1149,1037 @@ test('one stall that fails the pill in two windows counts as one failure', async
 
 test('the wait before a failed pill is drawn again doubles up to five minutes', () => {
   expect([0, 1, 2, 5, 6, 7, 5000].map(retryDelay)).toEqual([5_000, 10_000, 20_000, 160_000, 300_000, 300_000, 300_000])
+})
+
+// ---------------------------------------------------------------------------------------
+// The language of the lists.
+
+/** One session waiting with no title, one finished outside every repository, one at work. */
+const SPOKEN = [
+  { sessionId: 'local_t1', title: '', cwd: `${ROOT}\\repoA`, state: 'needs_input', link: 'claude://claude.ai/epitaxy/local_t1' },
+  { sessionId: 'local_t2', title: 'Done', cwd: 'C:\\elsewhere', state: 'unread', link: 'claude://claude.ai/epitaxy/local_t2' },
+  { sessionId: 'local_t3', title: 'Busy', cwd: `${ROOT}\\repoA`, state: 'working', link: 'claude://claude.ai/epitaxy/local_t3' },
+]
+
+const WORDS = {
+  en: {
+    waiting: ['Waiting for an answer', 'repoA · untitled'],
+    unread: ['Finished, not read yet', 'Done'],
+    working: ['At work', 'repoA · Busy'],
+    branches: ['Branches with no PR, not on the default branch', 'repoB/wip · no session'],
+    prs: ['Open PRs, not merged yet', 'repoA #12 Open work · no session'],
+    failed: 'repoA · scan failed',
+  },
+  fr: {
+    waiting: ['En attente de réponse', 'repoA · sans titre'],
+    unread: ['Terminées, pas encore lues', 'Done'],
+    working: ['En cours', 'repoA · Busy'],
+    branches: ['Branches sans PR, pas sur la branche par défaut', 'repoB/wip · aucune session'],
+    prs: ['PR ouvertes, pas encore mergées', 'repoA #12 Open work · aucune session'],
+    failed: 'repoA · scan impossible',
+  },
+}
+
+for (const language of ['en', 'fr'] as const) {
+  const words = WORDS[language]
+  // English is what the lists read when nothing is set.
+  const options: PluginOptions = language === 'en' ? {} : { language }
+
+  test(`every list is written in the language set (${language})`, { options }, async ($, on) => {
+    await start($, on, SPOKEN, newHost())
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    const pill = ['● 1', '● 1', '● 1', '⎇ 1', '↑ 1']
+    expect(await listOf(ui, pill, 0, 1)).toEqual(words.waiting)
+    expect(await listOf(ui, pill, 1, 1)).toEqual(words.unread)
+    expect(await listOf(ui, pill, 2, 1)).toEqual(words.working)
+    expect(await listOf(ui, pill, 3, 1)).toEqual(words.branches)
+    expect(await listOf(ui, pill, 4, 1)).toEqual(words.prs)
+    await ui.unmount()
+  })
+
+  test(`a repository whose scan failed is named in the list (${language})`, { options }, async ($, on) => {
+    await start($, on, [], newHost({ ghFailsIn: 'A' }))
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    expect(await listOf(ui, ['⎇ 1'], 0, 2)).toEqual([...words.branches, words.failed])
+    await ui.unmount()
+  })
+}
+
+// ---------------------------------------------------------------------------------------
+// Which counters are drawn, and how.
+
+test('a counter turned off is not drawn', { options: { showUnread: false, showBranches: false } }, async ($, on) => {
+  await start($, on, SESSIONS, newHost())
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['● 3', '● 4', '↑ 1'])).toEqual(['● 3', '● 4', '↑ 1'])
+  await ui.unmount()
+})
+
+test('each counter can be turned off by itself', { options: { showWaiting: false, showWorking: false, showPrs: false } }, async ($, on) => {
+  await start($, on, SESSIONS, newHost())
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['● 2', '⎇ 1'])).toEqual(['● 2', '⎇ 1'])
+  await ui.unmount()
+})
+
+test(
+  'with the session counters off, a session list that cannot be read draws nothing',
+  { options: { showWaiting: false, showUnread: false, showWorking: false } },
+  async ($, on) => {
+    await startBlind($, on)
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    for (let i = 0; i < 30; i++) await tick()
+    expect(await ui.findAll({ type: 'Client' })).toEqual([])
+    await ui.unmount()
+  },
+)
+
+test('with one session counter left, a session list that cannot be read shows its question mark', { options: { showWaiting: false, showUnread: false } }, async ($, on) => {
+  await startBlind($, on)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await texts(ui, 1)).toEqual(['● ?'])
+  await ui.unmount()
+})
+
+test('with the branch and PR counters off, neither git nor gh is run', { options: { showBranches: false, showPrs: false } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, DOTTED, host)
+  await clock.settle()
+  await clock.advance(120_000)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['● 2', '● 1', '● 1'])).toEqual(['● 2', '● 1', '● 1'])
+  expect(host.ghCalls).toEqual([])
+  expect(host.gitCalls).toEqual([])
+  expect([...host.ranIn]).toEqual([])
+  await ui.unmount()
+})
+
+test(
+  'with the branch and PR counters off, a code folder that cannot be read draws no question mark',
+  { options: { showBranches: false, showPrs: false } },
+  async ($, on) => {
+    const clock = await start($, on, [{ state: 'idle' }], newHost({ listFails: true }))
+    await clock.settle()
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    for (let i = 0; i < 30; i++) await tick()
+    expect(await ui.findAll({ type: 'Client' })).toEqual([])
+    await ui.unmount()
+  },
+)
+
+test('with the PR counter off, the account is not asked for', { options: { showPrs: false } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1'])).toEqual(['⎇ 1'])
+  // The branch counter still needs the open and merged PRs of each repository.
+  expect([...host.ghCalls].sort()).toEqual(['A:merged', 'A:open', 'B:merged', 'B:open'])
+  await ui.unmount()
+})
+
+test('with the PR counter off, an account gh cannot name breaks nothing', { options: { showPrs: false } }, async ($, on) => {
+  const clock = await start($, on, [], newHost({ whoFails: true }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1'])).toEqual(['⎇ 1'])
+  await ui.unmount()
+})
+
+test('with the branch counter off, only the open PRs are asked for', { options: { showBranches: false } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['↑ 1'])).toEqual(['↑ 1'])
+  expect([...host.ghCalls].sort()).toEqual(['A:open', 'B:open', 'user'])
+  // Git still says whether the repository has a remote default branch, and nothing more.
+  expect([...new Set(host.gitCalls)].sort()).toEqual(['A:symbolic-ref', 'B:symbolic-ref'])
+  await ui.unmount()
+})
+
+test('with the branch counter off, a failed scan is marked on the PR counter', { options: { showBranches: false } }, async ($, on) => {
+  await start($, on, [{ state: 'idle' }], newHost({ ghFails: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 1)
+  const marks = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
+  // Dim like every mark, so that it is not read as a count.
+  expect(marks.map(t => [plain(t.text), t.props.color, t.props.dimColor])).toEqual([['↑ ?', '#3fb950', true]])
+  await ui.unmount()
+})
+
+test('with the branch counter off, a repository whose scan failed is named under the PRs', { options: { showBranches: false } }, async ($, on) => {
+  await start($, on, [], newHost({ ghFailsIn: 'B' }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['↑ 1'], 0, 2)).toEqual([...WORDS.en.prs, 'repoB · scan failed'])
+  await ui.unmount()
+})
+
+test('with the branch counter off, the PR counter is drawn at zero for a repository left out', { options: { showBranches: false } }, async ($, on) => {
+  await start($, on, [], newHost({ ghFailsIn: 'A' }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['↑ 0'], 0, 1)).toEqual(['Open PRs, not merged yet', 'repoA · scan failed'])
+  await ui.unmount()
+})
+
+test('with both counters on, a repository whose scan failed is named under the branches alone', async ($, on) => {
+  await start($, on, [], newHost({ ghFailsIn: 'B' }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['⎇ 0', '↑ 1']
+  expect(await listOf(ui, pill, 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB · scan failed'])
+  expect(await listOf(ui, pill, 1, 1)).toEqual(WORDS.en.prs)
+  await ui.unmount()
+})
+
+test('each counter is drawn in its own color, the usual ones when nothing is set', async ($, on) => {
+  await start($, on, SESSIONS, newHost())
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await colored(ui, 5)).toEqual([
+    ['● 3', '#e5b400'],
+    ['● 2', '#3b82f6'],
+    ['● 4', '#9ca3af'],
+    ['⎇ 1', '#a371f7'],
+    ['↑ 1', '#3fb950'],
+  ])
+  await ui.unmount()
+})
+
+const DRESSED: PluginOptions = {
+  waitingColor: 'warning',
+  waitingGlyph: '!',
+  unreadColor: '#111111',
+  unreadGlyph: 'ok',
+  workingColor: '#222222',
+  workingGlyph: '…',
+  branchesColor: '#333333',
+  branchesGlyph: 'br',
+  prsColor: '#444444',
+  prsGlyph: 'PR',
+}
+
+test('each counter is drawn in the color and with the symbol set for it', { options: DRESSED }, async ($, on) => {
+  await start($, on, SESSIONS, newHost())
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await colored(ui, 5)).toEqual([
+    ['! 3', 'warning'],
+    ['ok 2', '#111111'],
+    ['… 4', '#222222'],
+    ['br 1', '#333333'],
+    ['PR 1', '#444444'],
+  ])
+  await ui.unmount()
+})
+
+test('a question mark is drawn with the symbol and color of its counter', { options: DRESSED }, async ($, on) => {
+  on('mcp.call', () => ({ value: { content: [], isError: true } }))
+  mock.clock(on, { now: NOW })
+  mock.store(on)
+  fakeHost(on, newHost({ ghFails: true }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 2)
+  const marks = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
+  // Dim, so that a mark is not read as a count.
+  expect(marks.map(t => [plain(t.text), t.props.color, t.props.dimColor])).toEqual([
+    ['… ?', '#222222', true],
+    ['br ?', '#333333', true],
+  ])
+  await ui.unmount()
+})
+
+test('a count is not drawn dim', async ($, on) => {
+  await start($, on, [{ state: 'unread' }], newHost({ quiet: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 1)
+  const [count] = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
+  expect(count?.props.dimColor).toBe(false)
+  await ui.unmount()
+})
+
+test("the hover list follows the person's theme when nothing is set", async ($, on) => {
+  await start($, on, DOTTED, newHost({ quiet: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await listOf(ui, ['● 2', '● 1', '● 1'], 0, 2)
+  // The whole list is one box on the background: its title, then its lines.
+  expect(await drawnOn(ui, 'inverseText')).toEqual(['Waiting for an answerrepoA · Ask firstAsk second'])
+  await ui.unmount()
+})
+
+test('the hover list is drawn on the colors set for it', { options: { listBackground: '#ffffff', listHighlight: '#dddddd' } }, async ($, on) => {
+  await start($, on, DOTTED, newHost({ quiet: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await listOf(ui, ['● 2', '● 1', '● 1'], 0, 2)
+  expect(await drawnOn(ui, '#ffffff')).toEqual(['Waiting for an answerrepoA · Ask firstAsk second'])
+  expect(await drawnOn(ui, 'inverseText')).toEqual([])
+  // Row 2 is the list's second line.
+  await ui.pointer({ type: 'move', x: 1, y: 2 })
+  for (let i = 0; i < 5; i++) await tick()
+  expect(await drawnOn(ui, '#dddddd')).toEqual(['Ask second'])
+  expect(await drawnOn(ui, 'subtle')).toEqual([])
+  await ui.unmount()
+})
+
+// ---------------------------------------------------------------------------------------
+// Whose pull requests and branches are counted.
+
+test('a pull request is counted by whose it is, as set', () => {
+  const mine = { login: 'me', is_bot: false }
+  const theirs = { login: 'other', is_bot: false }
+  const bot = { login: 'app/dependabot', is_bot: true }
+  const of = (scope: 'mine' | 'not-bots' | 'all') => [mine, theirs, bot, undefined, {}].map(author => isCountedPr(author, scope, 'me'))
+  expect(of('mine')).toEqual([true, false, false, false, false])
+  // One gh names no author for is not known to be a bot's.
+  expect(of('not-bots')).toEqual([true, true, false, true, true])
+  expect(of('all')).toEqual([true, true, true, true, true])
+})
+
+test("every open PR is counted when set so, and the account is not asked for", { options: { prScope: 'all' } }, async ($, on) => {
+  const host = newHost()
+  await start($, on, LINKED, host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 1', '↑ 4'], 1, 4)).toEqual([
+    'Open PRs, not merged yet',
+    'repoA #12 · Work on open',
+    'repoA #13 Bump · no session',
+    'repoA #14 Their work · no session',
+    'repoA #15 Orphan · no session',
+  ])
+  expect(whoCalls(host)).toBe(0)
+  await ui.unmount()
+})
+
+test('every open PR is counted when set so, even when gh cannot name its account', { options: { prScope: 'all' } }, async ($, on) => {
+  await start($, on, [], newHost({ whoFails: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1', '↑ 4'])).toEqual(['⎇ 1', '↑ 4'])
+  await ui.unmount()
+})
+
+test("a bot's open PR is left out when set so", { options: { prScope: 'not-bots' } }, async ($, on) => {
+  const host = newHost()
+  await start($, on, [], host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 1', '↑ 3'], 1, 3)).toEqual([
+    'Open PRs, not merged yet',
+    'repoA #12 Open work · no session',
+    'repoA #14 Their work · no session',
+    'repoA #15 Orphan · no session',
+  ])
+  expect(whoCalls(host)).toBe(0)
+  await ui.unmount()
+})
+
+test('a branch with no commit of mine is not counted', async ($, on) => {
+  const host = newHost({ authors: 'other@example.com\n' })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['↑ 1'])).toEqual(['↑ 1'])
+  await ui.unmount()
+})
+
+test('a branch with no commit of mine is counted when every branch is', { options: { branchScope: 'all' } }, async ($, on) => {
+  const host = newHost({ authors: 'other@example.com\n' })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 1', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB/wip · no session'])
+  // Whose commits they are is not asked for at all.
+  expect(host.gitCalls.filter(call => /:(log|config)$/.test(call))).toEqual([])
+  await ui.unmount()
+})
+
+test('a branch whose commits carry another address of mine is counted', { options: { myEmails: 'old@example.com; Other@Example.com' } }, async ($, on) => {
+  const clock = await start($, on, [], newHost({ authors: 'other@example.com\n' }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1', '↑ 1'])).toEqual(['⎇ 1', '↑ 1'])
+  await ui.unmount()
+})
+
+// ---------------------------------------------------------------------------------------
+// Where repositories are looked for.
+
+test('several code folders are named between semicolons, none twice', () => {
+  expect(codeRoots('~/code', HOME)).toEqual(['C:/Users/me/code'])
+  expect(codeRoots('~/code;D:\\src\\', HOME)).toEqual(['C:/Users/me/code', 'D:/src'])
+  expect(codeRoots(' ~/code ; ;D:/src;', HOME)).toEqual(['C:/Users/me/code', 'D:/src'])
+  expect(codeRoots('D:/src;D:\\src\\;~/code;D:/src', HOME)).toEqual(['D:/src', 'C:/Users/me/code'])
+  expect(codeRoots(';', HOME)).toEqual([])
+  // Two folders that differ by case are two folders where the system tells them apart.
+  expect(codeRoots('/home/me/Code;/home/me/code', '/home/me')).toEqual(['/home/me/Code', '/home/me/code'])
+})
+
+test('every code folder is scanned, and a session is tied to the repository of its own folder', { options: { codeRoot: 'D:\\src;E:\\work' } }, async ($, on) => {
+  const host = newHost()
+  // Both folders hold a repoB with a wip branch: the session works in the second one's.
+  const there = { sessionId: 'local_e1', title: 'Wip at work', cwd: 'E:\\work\\repoB\\.claude\\worktrees\\z', branch: 'wip', state: 'idle', link: 'claude://claude.ai/epitaxy/local_e1' }
+  const clock = await start($, on, [there], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['D:/src', 'E:/work'])
+  expect([...host.ranIn]).toEqual(['D:/src/repoA', 'D:/src/repoB', 'E:/work/repoA', 'E:/work/repoB'])
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 2', '↑ 2'], 0, 2)).toEqual([
+    'Branches with no PR, not on the default branch',
+    'repoB/wip · no session',
+    'repoB/wip · Wip at work',
+  ])
+  await ui.unmount()
+})
+
+test('a code folder named twice is scanned once', { options: { codeRoot: 'D:\\src;D:/src/' } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['D:/src'])
+  expect([...host.ranIn]).toEqual(['D:/src/repoA', 'D:/src/repoB'])
+})
+
+test('a code folder inside another does not count its repositories twice', { options: { codeRoot: 'D:\\src;D:\\src\\repoA' } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1', '↑ 1'])).toEqual(['⎇ 1', '↑ 1'])
+  await ui.unmount()
+})
+
+test('a code folder that is itself a repository is that one repository', { options: { codeRoot: 'D:\\src\\repoA' } }, async ($, on) => {
+  const host = newHost()
+  const inside = { sessionId: 'local_o1', title: 'Only one', cwd: 'D:\\src\\repoA\\.claude\\worktrees\\x', branch: 'feat/open', state: 'idle', link: 'claude://claude.ai/epitaxy/local_o1' }
+  const clock = await start($, on, [inside], host)
+  await clock.settle()
+  // It is not searched: it is the repository.
+  expect(host.listed).toEqual([])
+  expect([...host.ranIn]).toEqual(['D:/src/repoA'])
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['↑ 1'], 0, 1)).toEqual(['Open PRs, not merged yet', 'repoA #12 · Only one'])
+  await ui.unmount()
+})
+
+/**
+ * One code folder with repositories at three depths: solo and a hidden .dotfiles at the
+ * first, two under org at the second, one under org/deep at the third. Repositories
+ * also sit where no search goes: under a hidden folder, under node_modules, inside solo.
+ */
+const DEEP = {
+  tree: {
+    'D:/src': ['org', 'solo', '.cache', 'node_modules', '.dotfiles'],
+    'D:/src/org': ['repoA', 'repoB', 'deep'],
+    'D:/src/org/deep': ['far'],
+    'D:/src/.cache': ['hidden'],
+    'D:/src/node_modules': ['pkg'],
+    'D:/src/solo': ['inner'],
+    'D:/src/.dotfiles': [],
+    'D:/src/org/repoA': [],
+    'D:/src/org/repoB': [],
+    'D:/src/org/deep/far': [],
+  },
+  gitDirs: [
+    'D:/src/solo',
+    'D:/src/.dotfiles',
+    'D:/src/org/repoA',
+    'D:/src/org/repoB',
+    'D:/src/org/deep/far',
+    'D:/src/.cache/hidden',
+    'D:/src/node_modules/pkg',
+    'D:/src/solo/inner',
+  ],
+}
+
+test('one level under the code folder is searched when nothing is set', { options: { codeRoot: 'D:\\src' } }, async ($, on) => {
+  const host = newHost(DEEP)
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['D:/src'])
+  // A hidden folder that is a repository counts like any other.
+  expect([...host.ranIn].sort()).toEqual(['D:/src/.dotfiles', 'D:/src/solo'])
+})
+
+test('repositories are found as deep as set, and named by their path under the code folder', { options: { codeRoot: 'D:\\src', scanDepth: 2 } }, async ($, on) => {
+  const host = newHost(DEEP)
+  const rows = [
+    // A worktree of org/repoB on wip.
+    { sessionId: 'local_g1', title: 'Deep wip', cwd: 'D:\\src\\org\\repoB\\.claude\\worktrees\\z', branch: 'wip', state: 'idle', link: 'claude://claude.ai/epitaxy/local_g1' },
+    // A session at work in a folder of org/repoA.
+    { sessionId: 'local_g2', title: 'Deep work', cwd: 'D:\\src\\org\\repoA\\packages\\x', state: 'working', link: 'claude://claude.ai/epitaxy/local_g2' },
+  ]
+  const clock = await start($, on, rows, host)
+  await clock.settle()
+  // Neither a repository, nor a hidden folder, nor node_modules is searched for more.
+  expect(host.listed).toEqual(['D:/src', 'D:/src/org'])
+  expect([...host.ranIn].sort()).toEqual(['D:/src/.dotfiles', 'D:/src/org/repoA', 'D:/src/org/repoB', 'D:/src/solo'])
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['● 1', '⎇ 3', '↑ 1']
+  expect(await listOf(ui, pill, 0, 1)).toEqual(['At work', 'org/repoA · Deep work'])
+  expect(await listOf(ui, pill, 1, 3)).toEqual([
+    'Branches with no PR, not on the default branch',
+    'org/repoB/wip · Deep wip',
+    'solo/wip · no session',
+    '.dotfiles/wip · no session',
+  ])
+  expect(await listOf(ui, pill, 2, 1)).toEqual(['Open PRs, not merged yet', 'org/repoA #12 Open work · no session'])
+  await ui.unmount()
+})
+
+test('the search stops at the depth set', { options: { codeRoot: 'D:\\src', scanDepth: 3 } }, async ($, on) => {
+  const host = newHost(DEEP)
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['D:/src', 'D:/src/org', 'D:/src/org/deep'])
+  expect([...host.ranIn].sort()).toEqual([
+    'D:/src/.dotfiles',
+    'D:/src/org/deep/far',
+    'D:/src/org/repoA',
+    'D:/src/org/repoB',
+    'D:/src/solo',
+  ])
+})
+
+test(
+  'with the branch and PR counters off, sessions are still named by the repositories found',
+  { options: { codeRoot: 'D:\\src', scanDepth: 2, showBranches: false, showPrs: false } },
+  async ($, on) => {
+    const host = newHost(DEEP)
+    const rows = [{ sessionId: 'local_g2', title: 'Deep work', cwd: 'D:\\src\\org\\repoA\\packages\\x', state: 'working', link: 'claude://claude.ai/epitaxy/local_g2' }]
+    const clock = await start($, on, rows, host)
+    await clock.settle()
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    expect(await listOf(ui, ['● 1'], 0, 1)).toEqual(['At work', 'org/repoA · Deep work'])
+    expect(host.gitCalls).toEqual([])
+    expect(host.ghCalls).toEqual([])
+    await ui.unmount()
+  },
+)
+
+test('a folder under the code folder that cannot be read holds nothing, and breaks nothing', { options: { codeRoot: 'D:\\src', scanDepth: 2 } }, async ($, on) => {
+  const { 'D:/src/org': _unreadable, ...tree } = DEEP.tree
+  const host = newHost({ ...DEEP, tree })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect([...host.ranIn].sort()).toEqual(['D:/src/.dotfiles', 'D:/src/solo'])
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 2'], 0, 2)).toEqual([
+    'Branches with no PR, not on the default branch',
+    'solo/wip · no session',
+    '.dotfiles/wip · no session',
+  ])
+  await ui.unmount()
+})
+
+test('a code folder that cannot be read is named, the others still count', { options: { codeRoot: 'D:\\src;E:\\gone' } }, async ($, on) => {
+  const host = newHost(DEEP)
+  const clock = await start($, on, [], host)
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 2'], 0, 3)).toEqual([
+    'Branches with no PR, not on the default branch',
+    'solo/wip · no session',
+    '.dotfiles/wip · no session',
+    'E:/gone · scan failed',
+  ])
+  await ui.unmount()
+})
+
+test('a repository or a folder of repositories is left out by its name', () => {
+  expect(isIgnored('repoA', ['repoa'])).toBe(true)
+  expect(isIgnored('org/RepoA', ['org/repoa'])).toBe(true)
+  // A folder named leaves out all it holds.
+  expect(isIgnored('org/repoA', ['org'])).toBe(true)
+  expect(isIgnored('org', ['org'])).toBe(true)
+  // A name is a whole folder name, not the start of one.
+  expect(isIgnored('organic', ['org'])).toBe(false)
+  expect(isIgnored('repoA', ['org/repoa'])).toBe(false)
+  expect(isIgnored('other/repoA', ['repoa'])).toBe(false)
+  expect(isIgnored('repoA', ['repob', 'repoa'])).toBe(true)
+  expect(isIgnored('repoA', [])).toBe(false)
+})
+
+test('a repository left out is not scanned', { options: { ignoreRepos: 'RepoB' } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect([...host.ranIn]).toEqual(['C:/Users/me/code/repoA'])
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['↑ 1'])).toEqual(['↑ 1'])
+  await ui.unmount()
+})
+
+test('a folder left out is not searched', { options: { codeRoot: 'D:\\src', scanDepth: 3, ignoreRepos: 'org/deep;solo' } }, async ($, on) => {
+  const host = newHost(DEEP)
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['D:/src', 'D:/src/org'])
+  expect([...host.ranIn].sort()).toEqual(['D:/src/.dotfiles', 'D:/src/org/repoA', 'D:/src/org/repoB'])
+})
+
+test('a code folder that is a repository left out is not scanned', { options: { codeRoot: 'D:\\src\\repoA', ignoreRepos: 'repoA' } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  await clock.advance(5_000)
+  expect([...host.ranIn]).toEqual([])
+})
+
+// ---------------------------------------------------------------------------------------
+// How often git and GitHub are asked.
+
+test('the wait between two scans grows with the gh calls of the last one', () => {
+  const usual = settingsFrom({})
+  expect(scanPeriodMs(usual, 0)).toBe(60_000)
+  // 16 calls a scan fit a thousand an hour at one scan a minute, 17 do not.
+  expect(scanPeriodMs(usual, 16)).toBe(60_000)
+  expect(scanPeriodMs(usual, 17)).toBe(61_200)
+  expect(scanPeriodMs(usual, 39)).toBe(140_400)
+  // Rounded up: a scan a moment early would pass the limit.
+  expect(scanPeriodMs(settingsFrom({ ghCallsPerHour: 7 }), 1)).toBe(514_286)
+  expect(scanPeriodMs(settingsFrom({ ghCallsPerHour: 0 }), 39)).toBe(60_000)
+  expect(scanPeriodMs(settingsFrom({ scanSeconds: 300 }), 39)).toBe(300_000)
+  expect(scanPeriodMs(settingsFrom({ scanSeconds: 300, ghCallsPerHour: 100 }), 39)).toBe(1_404_000)
+})
+
+test('a scan is not made again before the wait set', { options: { scanSeconds: 120 } }, async ($, on) => {
+  const host = newHost({ store: left(SHARED, NOW - 119_999) })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.ghCalls).toEqual([])
+})
+
+test('a scan is made again once the wait set has passed', { options: { scanSeconds: 120 } }, async ($, on) => {
+  const host = newHost({ store: left(SHARED, NOW - 120_000) })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(openCalls(host)).toBe(1)
+})
+
+test('a scan that made many gh calls is not made again before its share of the hour has passed', async ($, on) => {
+  // 39 calls at a thousand an hour: 140.4 s.
+  const host = newHost({ store: left({ ...SHARED, ghCalls: 39 }, NOW - 140_399) })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.ghCalls).toEqual([])
+})
+
+test('a scan that made many gh calls is made again once its share of the hour has passed', async ($, on) => {
+  const host = newHost({ store: left({ ...SHARED, ghCalls: 39 }, NOW - 140_400) })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(openCalls(host)).toBe(1)
+})
+
+test('with no limit set, a scan that made many gh calls is made again after the usual wait', { options: { ghCallsPerHour: 0 } }, async ($, on) => {
+  const host = newHost({ store: left({ ...SHARED, ghCalls: 39 }, NOW - 60_000) })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(openCalls(host)).toBe(1)
+})
+
+test('each scan counts its gh calls, and the next one waits for them', { options: { ghCallsPerHour: 100 } }, async ($, on) => {
+  const host = newHost()
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  // The account, then the open and the merged PRs of both repositories.
+  expect([...host.ghCalls].sort()).toEqual(['A:merged', 'A:open', 'B:merged', 'B:open', 'user'])
+
+  // Five calls at a hundred an hour: the next scan is due 180 s after this one started.
+  await clock.advance(175_000)
+  expect(host.ghCalls).toHaveLength(5)
+  await clock.advance(5_000)
+  await until(() => host.ghCalls.length >= 10)
+  expect(host.ghCalls).toHaveLength(10)
+})
+
+test('a scan whose every gh call failed still counts them', { options: { ghCallsPerHour: 10 } }, async ($, on) => {
+  const host = newHost({ ghFails: true })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  // The account alone was asked for: at ten calls an hour the next scan is due 360 s later.
+  expect(host.ghCalls).toEqual(['user'])
+  await clock.advance(355_000)
+  expect(host.ghCalls).toHaveLength(1)
+  await clock.advance(5_000)
+  await until(() => host.ghCalls.length >= 2)
+  expect(host.ghCalls).toHaveLength(2)
+})
+
+test('the list of sessions is read as often as set', { options: { pollSeconds: 30 } }, async ($, on) => {
+  const host = newHost({ quiet: true })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.sessionCalls).toBe(1)
+  await clock.advance(29_999)
+  expect(host.sessionCalls).toBe(1)
+  await clock.advance(1)
+  expect(host.sessionCalls).toBe(2)
+})
+
+test('the list of sessions is read every five seconds when nothing is set', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  await clock.advance(4_999)
+  expect(host.sessionCalls).toBe(1)
+  await clock.advance(1)
+  expect(host.sessionCalls).toBe(2)
+})
+
+test('a recent scan made with other settings is made again at once', { options: { prScope: 'all' } }, async ($, on) => {
+  // Left a second ago by a session that counted my PRs alone.
+  const host = newHost({ store: left(SHARED, NOW - 1_000, { prScope: 'mine' }) })
+  await start($, on, [], host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1', '↑ 4'])).toEqual(['⎇ 1', '↑ 4'])
+  await ui.unmount()
+})
+
+test('a recent scan made with the same settings is kept, whatever the settings are', { options: { prScope: 'all', scanDepth: 2 } }, async ($, on) => {
+  const host = newHost({ store: left(SHARED, NOW - 1_000, { prScope: 'all', scanDepth: 2 }) })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.ghCalls).toEqual([])
+})
+
+test('a session whose settings differ from the others scans ahead of time once, not at every poll', async ($, on) => {
+  const host = newHost({ store: null })
+  // Another session, set otherwise, writes its own settings back after each of ours.
+  const held: Record<string, { value: unknown; version: number }> = {
+    'scan-started': { value: NOW - 1_000, version: 1 },
+    'scan-result': { value: SHARED, version: 1 },
+  }
+  on('store.get', (_, e) => {
+    if (e.key === 'scan-settings') return { value: "another session's", version: 1 }
+    return { value: held[e.key]?.value, version: held[e.key]?.version ?? 0 }
+  })
+  on('store.set', (_, e) => {
+    const version = held[e.key]?.version ?? 0
+    const isSet = e.ifVersion === undefined || e.ifVersion === version
+    if (isSet) held[e.key] = { value: e.value, version: version + 1 }
+    return { value: e.ifVersion === undefined ? undefined : { isSet, version: version + 1 } }
+  })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(openCalls(host)).toBe(1)
+
+  // The polls of the next 55 seconds leave GitHub alone: the usual wait stands again.
+  await clock.advance(55_000)
+  expect(openCalls(host)).toBe(1)
+  await clock.advance(5_000)
+  await until(() => openCalls(host) > 1)
+  expect(openCalls(host)).toBe(2)
+})
+
+// ---------------------------------------------------------------------------------------
+// The systems the mod runs on.
+
+test('a system that is not Windows is told from the name it says', () => {
+  expect(unixOf('Darwin\n')).toBe('mac')
+  expect(unixOf('Linux\n')).toBe('linux')
+  expect(unixOf('Linux')).toBe('linux')
+  // Any other hands a link over as Linux does.
+  expect(unixOf('FreeBSD\n')).toBe('linux')
+  expect(unixOf('')).toBe('linux')
+})
+
+test('a link is handed to the command of the system', () => {
+  expect(opener('windows', 'claude://x')).toEqual(['explorer.exe', 'claude://x'])
+  expect(opener('mac', 'claude://x')).toEqual(['open', 'claude://x'])
+  expect(opener('linux', 'claude://x')).toEqual(['xdg-open', 'claude://x'])
+})
+
+for (const system of ['mac', 'linux'] as const) {
+  test(`on ${system} the code folder is under HOME, and a session is opened by the system's own command`, async ($, on) => {
+    const host = newHost({ system })
+    const home = HOMES[system]
+    const rows = [
+      { sessionId: 'local_p1', title: 'Elsewhere', cwd: `${home}/code/repoB/.claude/worktrees/z`, branch: 'wip', state: 'idle', link: 'claude://claude.ai/epitaxy/local_p1' },
+    ]
+    const clock = await start($, on, rows, host)
+    await clock.settle()
+    expect(host.listed).toEqual([`${home}/code`])
+    expect([...host.ranIn]).toEqual([`${home}/code/repoA`, `${home}/code/repoB`])
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    expect(await listOf(ui, ['⎇ 1', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB/wip · Elsewhere'])
+    // The purple counter is tied to one session: a click on it opens that session.
+    await ui.pointer({ type: 'leave', x: 0, y: 0 })
+    await settled(ui, ['⎇ 1', '↑ 1'])
+    await ui.pointer({ type: 'down', x: 1, y: 0, button: 'left' })
+    await until(() => host.opened.length > 0)
+    expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_p1'])
+    expect(host.openedWith).toEqual([system === 'mac' ? 'open' : 'xdg-open'])
+    await ui.unmount()
+  })
+}
+
+test('where both variables name a home folder, as in Git Bash on Windows, USERPROFILE is the one', async ($, on) => {
+  const host = newHost({ env: { USERPROFILE: HOME, HOME: 'C:\\Users\\other', OS: 'Windows_NT' } })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['C:/Users/me/code'])
+})
+
+test('an empty USERPROFILE names no home folder: HOME does', async ($, on) => {
+  const host = newHost({ env: { USERPROFILE: '', HOME: 'C:\\Users\\me', OS: 'Windows_NT' } })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.listed).toEqual(['C:/Users/me/code'])
+})
+
+// ---------------------------------------------------------------------------------------
+// git and gh, answered as the real ones answer.
+
+test('more open PRs than gh lists unasked are all counted', async ($, on) => {
+  // gh pr list stops at thirty when it is not told how many.
+  const clock = await start($, on, [], newHost({ moreOpen: 40 }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1', '↑ 41'])).toEqual(['⎇ 1', '↑ 41'])
+  await ui.unmount()
+})
+
+test('a branch merged long ago is not counted, however many PRs were merged since', async ($, on) => {
+  // The PR of feat/squashed is the forty-first gh lists, the most recent first.
+  const clock = await start($, on, [], newHost({ mergedSince: 40 }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1', '↑ 1'])).toEqual(['⎇ 1', '↑ 1'])
+  await ui.unmount()
+})
+
+test('a repository whose branches cannot be read is named as one whose scan failed', async ($, on) => {
+  const clock = await start($, on, [], newHost({ refsFailIn: 'B' }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['⎇ 0', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB · scan failed'])
+  await ui.unmount()
+})
+
+test('without gh on the machine, the scan shows its question mark, and keeps it between two scans', async ($, on) => {
+  const clock = await start($, on, [{ state: 'idle' }], newHost({ ghMissing: true }))
+  await clock.settle()
+  // The polls before the next scan read what the broken one left for every session.
+  await clock.advance(10_000)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await texts(ui, 1)).toEqual(['⎇ ?'])
+  await ui.unmount()
+})
+
+test('the account is asked for outside every repository', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(host.accountInit).toEqual(['none'])
+})
+
+test('what is no folder is not looked into for a repository', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  // The code folder holds repoA, repoB, a plain folder and a file, notes.txt.
+  expect([...new Set(host.probed)].sort()).toEqual([
+    'C:/Users/me/code/.git',
+    'C:/Users/me/code/plain/.git',
+    'C:/Users/me/code/repoA/.git',
+    'C:/Users/me/code/repoB/.git',
+  ])
+})
+
+// ---------------------------------------------------------------------------------------
+// More on what is drawn.
+
+test("with the PR counter off, no PR is drawn, whoever's are counted", { options: { showPrs: false, prScope: 'all' } }, async ($, on) => {
+  const clock = await start($, on, [], newHost())
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await settled(ui, ['⎇ 1'])).toEqual(['⎇ 1'])
+  await ui.unmount()
+})
+
+/** The texts the pill draws, each with whether it is drawn dim. */
+async function dimOf(ui: Ui): Promise<Record<string, unknown>> {
+  return Object.fromEntries((await ui.findAll(Q)).map(t => [plain(t.text), t.props.dimColor]))
+}
+
+test('a line that opens nothing is drawn dim', async ($, on) => {
+  const clock = await start($, on, [], newHost({ ghFailsIn: 'A' }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await listOf(ui, ['⎇ 1'], 0, 2)
+  const dim = await dimOf(ui)
+  expect(dim['repoB/wip · no session']).toBe(true)
+  expect(dim['repoA · scan failed']).toBe(true)
+  await ui.unmount()
+})
+
+test('a line that opens a session is not drawn dim, beside one that opens nothing', { options: { prScope: 'all' } }, async ($, on) => {
+  const clock = await start($, on, LINKED, newHost())
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['⎇ 1', '↑ 4']
+  await listOf(ui, pill, 0, 1)
+  expect((await dimOf(ui))['repoB/wip · Wip worktree']).toBe(false)
+  await listOf(ui, pill, 1, 4)
+  const dim = await dimOf(ui)
+  expect(dim['repoA #12 · Work on open']).toBe(false)
+  expect(dim['repoA #13 Bump · no session']).toBe(true)
+  await ui.unmount()
+})
+
+const USUAL = settingsFrom({})
+
+/** One branch of repoB with no PR, as a scan of D:/src holds it. */
+const WORK: Branches = {
+  count: 1,
+  names: ['repoB/wip'],
+  items: [{ repo: 'repoB', path: 'D:/src/repoB', name: 'wip' }],
+  openPrs: [],
+  failedRepos: [],
+  repos: [{ name: 'repoB', path: 'D:/src/repoB' }],
+  ghCalls: 3,
+  error: null,
+}
+
+const drawn = (sessions: Counts | null, work: Branches | null, s = USUAL) =>
+  pillItems(sessions, work, s, ['D:/src']).map(item => [item.text, item.isDim, item.entries.map(entry => entry.label)])
+
+test('the scan is drawn before the sessions are known', () => {
+  expect(drawn(null, WORK)).toEqual([['⎇ 1', false, ['repoB/wip · no session']]])
+})
+
+test('the scan is drawn beside a list of sessions that cannot be read', () => {
+  // A failed read holds no session at all.
+  const blind: Counts = { needsInput: 0, unread: 0, error: 'list_sessions failed' }
+  expect(drawn(blind, WORK)).toEqual([
+    ['● ?', true, []],
+    ['⎇ 1', false, ['repoB/wip · no session']],
+  ])
+})
+
+test('with the branch and PR counters off, a scan that failed draws no question mark', () => {
+  const off = settingsFrom({ showBranches: false, showPrs: false })
+  expect(drawn(null, { count: 0, names: [], error: 'the store is gone' }, off)).toEqual([])
+})
+
+test('a count stored before branches were listed draws alone: no list, and no PR counter', () => {
+  // Before 0.4.0 a scan held its count and names, neither split branches nor open PRs.
+  expect(drawn(null, { count: 2, names: ['repoA/x', 'repoA/y'], error: null })).toEqual([['⎇ 2', false, []]])
+})
+
+// ---------------------------------------------------------------------------------------
+// Which repository a folder is in.
+
+test('a folder is in the deepest repository that holds it', () => {
+  const outer = { name: 'repoA', path: 'D:/src/repoA' }
+  const inner = { name: 'sub', path: 'D:/src/repoA/vendor/sub' }
+  const roots = ['D:/src', 'D:/src/repoA/vendor']
+  for (const repos of [
+    [outer, inner],
+    [inner, outer],
+  ]) {
+    expect(repoAt('D:\\src\\repoA\\vendor\\sub\\lib', { repos, roots })).toEqual(inner)
+    expect(repoAt('D:\\src\\repoA\\lib', { repos, roots })).toEqual(outer)
+  }
+})
+
+test("a repository's own folder is in it, a folder that only starts like it is not", () => {
+  const repo = { name: 'org/repo', path: 'D:/src/org/repo' }
+  const places = { repos: [repo], roots: ['D:/src'] }
+  expect(repoAt('D:\\src\\org\\repo', places)).toEqual(repo)
+  expect(repoAt('d:/SRC/org/repo/', places)).toEqual(repo)
+  // Named as before any scan: by its first folder under the code folder.
+  expect(repoAt('D:\\src\\org\\repo-two', places)).toEqual({ name: 'org', path: 'D:/src/org' })
+})
+
+test('of two repositories found at one folder, spelled otherwise, the first names it', () => {
+  // Two code folders that lead to the same place, where case does not tell folders apart.
+  const first = { name: 'org/repo', path: 'D:/src/org/repo' }
+  const second = { name: 'repo', path: 'd:/src/org/repo' }
+  expect(repoAt('D:/src/org/repo/lib', { repos: [first, second], roots: [] })).toEqual(first)
+})
+
+test('before any scan, a folder is named by its first folder under the code folder that holds it', () => {
+  const places = { repos: [], roots: ['D:/src', 'E:/work'] }
+  expect(repoAt('E:\\work\\repoZ\\lib', places)).toEqual({ name: 'repoZ', path: 'E:/work/repoZ' })
+  expect(repoAt('F:\\elsewhere\\repoZ', places)).toBe(null)
+  // A code folder itself is in no repository.
+  expect(repoAt('E:\\work', places)).toBe(null)
+})
+
+// ---------------------------------------------------------------------------------------
+// Whose settings the last scan was made with.
+
+/** A store the test reads and writes behind the sessions' backs, versioned like the real one. */
+function heldStore(on: Parameters<TestBody>[1], initial: Record<string, unknown>) {
+  const held: Record<string, { value: unknown; version: number }> = {}
+  for (const [key, value] of Object.entries(initial)) held[key] = { value, version: 1 }
+  on('store.get', (_, e) => ({ value: held[e.key]?.value, version: held[e.key]?.version ?? 0 }))
+  on('store.set', (_, e) => {
+    const version = held[e.key]?.version ?? 0
+    const isSet = e.ifVersion === undefined || e.ifVersion === version
+    if (isSet) held[e.key] = { value: e.value, version: version + 1 }
+    return { value: e.ifVersion === undefined ? undefined : { isSet, version: version + 1 } }
+  })
+  return held
+}
+
+test('a scan made once the wait has passed leaves its own settings for the next session', { options: { prScope: 'all' } }, async ($, on) => {
+  const mine = scanSignature(settingsFrom({ prScope: 'all' }))
+  // A second ago a session set like this one scanned: there is nothing to do yet.
+  const held = heldStore(on, left(SHARED, NOW - 1_000, { prScope: 'all' }))
+  const host = newHost({ store: null })
+  const clock = await start($, on, [], host)
+  await clock.settle()
+  expect(openCalls(host)).toBe(0)
+
+  // A session set otherwise leaves its settings in between: this one's next scan, due
+  // by the clock alone, says again whose settings the result was made with.
+  held['scan-settings'] = { value: "another session's", version: 2 }
+  await clock.advance(60_000)
+  await until(() => openCalls(host) > 0)
+  expect(openCalls(host)).toBe(1)
+  expect(held['scan-settings']?.value).toBe(mine)
 })

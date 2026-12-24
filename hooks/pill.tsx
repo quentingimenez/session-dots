@@ -6,11 +6,6 @@ import type { ClientModule } from 'claude-code'
 import { GAP, LIST_PAD, layout, lineAt, nextHover, pressTarget } from './pill-model'
 import type { PillProps, PillState } from './pill-model'
 
-const LIST_BACKGROUND = '#1f1f1f'
-
-/** The background of the list's line under the pointer. */
-const LINE_HIGHLIGHT = '#3a3a3a'
-
 /** U+2800, the empty braille cell: one blank cell that is no space, so it takes the pointer. */
 const BLANK = '⠀'
 
@@ -43,13 +38,13 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
   return (
     <Box flexDirection="column" alignItems="flex-end">
       {list && (
-        <Box flexDirection="column" backgroundColor={LIST_BACKGROUND}>
+        <Box flexDirection="column" backgroundColor={props.listBackground}>
           <Box paddingX={LIST_PAD}>
             <Text dimColor>{list.title}</Text>
           </Box>
           {/* Each line keeps its own padding, so a lit line is lit edge to edge. */}
           {list.entries.map((entry, i) => (
-            <Box paddingX={LIST_PAD} backgroundColor={i === row ? LINE_HIGHLIGHT : undefined}>
+            <Box paddingX={LIST_PAD} backgroundColor={i === row ? props.listHighlight : undefined}>
               <Text dimColor={entry.sessionId === '' && i !== row}>{entry.label}</Text>
             </Box>
           ))}
