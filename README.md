@@ -9,7 +9,7 @@ at a glance which sessions and branches wait for you.
 | blue `●` | sessions that finished and were not read yet |
 | grey `●` | sessions at work |
 | purple `⎇` | local branches with your commits, no pull request, and not on the default branch |
-| green `↑` | open pull requests, bots left out |
+| green `↑` | your open pull requests: those of the account `gh` is signed in to |
 
 Hover a counter to list what it counts, click a line to open its session. A counter at zero is
 hidden, and a `?` means its source could not be read. The texts of the lists are in French.
@@ -45,7 +45,7 @@ requests, `~/code` when not set. Change it in `/config`.
 
 GitHub's hourly quota belongs to the account, not to a session. All the open sessions therefore
 share one scan a minute through the mod's store: one session claims it, the others show its
-result. Each scan runs `gh` once or twice per repository.
+result. Each scan runs `gh` once to learn your account, then once or twice per repository.
 
 `scan impossible` next to a repository means that one of its `git` or `gh` commands failed. When
 every repository shows it, check the quota with `gh api rate_limit`.

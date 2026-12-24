@@ -37,7 +37,10 @@ export type Branches = {
   names: string[]
   /** The same branches, split. Absent in values stored before 0.4.0. */
   items?: BranchRef[]
-  /** Open PRs not yet merged, bots' left out. Absent in values stored before 0.4.0. */
+  /**
+   * My open PRs not yet merged. Absent in values stored before 0.4.0; before 0.10.2 a
+   * collaborator's were held too.
+   */
   openPrs?: PrRef[]
   /** Repositories whose scan failed, left out of the count. Absent before 0.8.0. */
   failedRepos?: string[]

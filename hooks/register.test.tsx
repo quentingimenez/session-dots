@@ -111,13 +111,16 @@ const ran = (stdout: string, exitCode = 0) => ({
 
 /**
  * Two repositories under the code folder, a plain folder and a file:
- * repoA (default main, main checked out) has a branch with open PR #12's work, one
- * squash-merged, one with nothing of its own, and a bot's open PR; repoB (default
- * master, wip checked out) has unpushed work on master, which is not counted, and
- * wip, with work and no PR.
+ * repoA (default main, main checked out) has a branch with my open PR #12's work, one
+ * squash-merged, one with nothing of its own, one with a collaborator's open PR, a bot's
+ * open PR and one gh names no author for; repoB (default master, wip checked out) has
+ * unpushed work on master, which is not counted, and wip, with work and no PR.
+ * gh is signed in as `me`.
  */
 type Host = {
   ghFails?: boolean
+  /** gh lists pull requests, and cannot say which account it is signed in to. */
+  whoFails?: boolean
   /** The variable that names the home folder is unset. */
   homeless?: boolean
   /** The code folder cannot be read. */
@@ -152,6 +155,12 @@ function fakeHost(on: Parameters<TestBody>[1], host: Host) {
       host.opened.push(e.argv[1] ?? '')
       return ran('', 1)
     }
+    // The account is the same in every repository: asked outside them all.
+    if (cmd === 'gh' && sub === 'api') {
+      host.ghCalls.push('user')
+      const isAsked = e.argv.join(' ') === 'gh api user --jq .login'
+      return isAsked && !host.ghFails && !host.whoFails ? ran('me\n') : ran('', 1)
+    }
     host.ranIn.add((e.init?.cwd ?? '').replace(/\\/g, '/'))
     if (cmd === 'git' && sub === 'symbolic-ref') {
       return ran(repo === 'A' ? 'origin/main\n' : 'origin/master\n')
@@ -163,7 +172,7 @@ function fakeHost(on: Parameters<TestBody>[1], host: Host) {
       if (host.quiet) return ran(repo === 'A' ? 'main 0 0\n' : 'master 0 0\n')
       return ran(
         repo === 'A'
-          ? 'main 0 0\nfeat/open 2 0\nfeat/squashed 1 3\nfeat/done 0 4\n'
+          ? 'main 0 0\nfeat/open 2 0\nfeat/squashed 1 3\nfeat/done 0 4\nfeat/theirs 1 0\n'
           : 'master 1 0\nwip 3 0\n',
       )
     }
@@ -179,6 +188,9 @@ function fakeHost(on: Parameters<TestBody>[1], host: Host) {
         JSON.stringify([
           { number: 12, headRefName: 'feat/open', title: 'Open work', author: { login: 'me', is_bot: false } },
           { number: 13, headRefName: 'bump', title: 'Bump', author: { login: 'app/dependabot', is_bot: true } },
+          // A collaborator's PR, on a branch I have locally with a commit of mine.
+          { number: 14, headRefName: 'feat/theirs', title: 'Their work', author: { login: 'other', is_bot: false } },
+          { number: 15, headRefName: 'orphan', title: 'Orphan' },
         ]),
       )
     }
@@ -287,7 +299,8 @@ test('the pill counts sessions, then branches without a PR, then open PRs', asyn
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount({ ...CELL, surface })
     // Yellow (waiting), blue (unread), grey (working), purple (branches with no PR), green
-    // (open PRs). repoA's feat/open has open PR #12: it is the green counter's, not the purple's.
+    // (my open PRs). repoA's feat/open has open PR #12: it is the green counter's, not the
+    // purple's. feat/theirs has a collaborator's open PR: it is neither's.
     expect(await texts(ui, 5)).toEqual(['● 3', '● 2', '● 4', '⎇ 1', '↑ 1'])
     await ui.unmount()
   }
@@ -299,10 +312,10 @@ test('a counter at zero is not drawn', async ($, on) => {
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 1)).toEqual(['● 1'])
-  await until(() => new Set(host.ghCalls).size >= 2)
-  // No branch had work of its own, so GitHub was asked for open PRs alone
+  await until(() => new Set(host.ghCalls).size >= 3)
+  // No branch had work of its own, so GitHub was asked for its account and open PRs alone
   // (the scan may have run more than once by now).
-  expect([...new Set(host.ghCalls)].sort()).toEqual(['A:open', 'B:open'])
+  expect([...new Set(host.ghCalls)].sort()).toEqual(['A:open', 'B:open', 'user'])
   await ui.unmount()
 })
 
@@ -332,6 +345,14 @@ test('a failed session call shows a question mark', async ($, on) => {
 
 test('a failed GitHub call shows a question mark, not a count that may be wrong', async ($, on) => {
   await start($, on, [{ state: 'idle' }], newHost({ ghFails: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await texts(ui, 1)).toEqual(['⎇ ?'])
+  await ui.unmount()
+})
+
+test("an account gh cannot name shows a question mark, not everyone's PRs", async ($, on) => {
+  await start($, on, [{ state: 'idle' }], newHost({ whoFails: true }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 1)).toEqual(['⎇ ?'])
@@ -375,7 +396,7 @@ test('clicking a line of the list opens its session', async ($, on) => {
   await ui.unmount()
 })
 
-test('hovering the green counter lists open PRs, bots left out', async ($, on) => {
+test("hovering the green counter lists my open PRs, not a collaborator's or a bot's", async ($, on) => {
   await start($, on, LINKED, newHost())
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
@@ -383,6 +404,7 @@ test('hovering the green counter lists open PRs, bots left out', async ($, on) =
   // "↑ 1" takes cells 4 to 6 of "⎇ 1 ↑ 1".
   await ui.pointer({ type: 'move', x: 5, y: 0 })
 
+  // Of repoA's four open PRs only #12 is the signed-in account's.
   // s4, repoB's worktree on a branch named like the PR's, is not tied to repoA's PR.
   expect(await texts(ui, 4)).toEqual(['PR ouvertes, pas encore mergées', 'repoA #12 · Work on open', '⎇ 1', '↑ 1'])
   await ui.unmount()
@@ -583,6 +605,7 @@ const SHARED = {
 }
 
 const openCalls = (host: Host) => host.ghCalls.filter(c => c === 'A:open').length
+const whoCalls = (host: Host) => host.ghCalls.filter(c => c === 'user').length
 
 test("a session shows another session's recent scan without asking GitHub", async ($, on) => {
   const host = newHost({ store: { 'scan-started': NOW - 59_999, 'scan-result': SHARED } })
@@ -602,6 +625,8 @@ test('a scan a minute old is made again', async ($, on) => {
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 2)).toEqual(['⎇ 1', '↑ 1'])
   expect(openCalls(host)).toBe(1)
+  // The account is asked for once a scan, not once a repository.
+  expect(whoCalls(host)).toBe(1)
   await ui.unmount()
 })
 
