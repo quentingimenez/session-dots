@@ -47,6 +47,11 @@ export type Branches = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'session-dots': { counts: Counts | null; branches: Branches | null }
+    'session-dots': {
+      counts: Counts | null
+      branches: Branches | null
+      /** How many times the pill's drawing has failed. Absent before 0.10.1. */
+      failures: number
+    }
   }
 }

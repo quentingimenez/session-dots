@@ -1,6 +1,6 @@
 {
   "name": "session-dots",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session",
   "license": "MIT",
   "types": "./types/index.d.ts",
