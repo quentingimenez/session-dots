@@ -32,7 +32,7 @@ claude plugin install session-dots --marketplace quentingimenez/session-dots
 
 - The Claude desktop app on Windows: the session counters read its session list, and a click
   opens a session through `explorer.exe`.
-- Claude Code 2.1.354, the version it is tested with. The tests do not pass on 2.1.318.
+- Claude Code 2.1.356, the version it is tested with. The tests do not pass on 2.1.318.
 - `git`, and `gh` signed in to GitHub.
 - Your repositories directly under one folder: `~/code`, or the one you name.
 
@@ -53,9 +53,11 @@ every repository shows it, check the quota with `gh api rate_limit`.
 ## Development
 
 ```
-claude plugin validate .
-claude plugin test .
+npm run verify
 ```
+
+It validates the mod and runs its tests with the Claude Code version named in `package.json`,
+fetched through `npx`. CI runs the same command on every pull request.
 
 ## License
 

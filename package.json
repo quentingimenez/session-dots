@@ -1,0 +1,8 @@
+{
+  "name": "session-dots",
+  "private": true,
+  "scripts": {
+    "claude": "npx --yes @anthropic-ai/claude-code@2.1.356",
+    "verify": "npm run claude -- plugin validate . && npm run claude -- plugin test ."
+  }
+}
