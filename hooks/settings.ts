@@ -128,7 +128,9 @@ export function settingsFrom(options: PluginOptions): Settings {
       prs: look('prs'),
     },
     listBackground: color(options.listBackground, 'inverseText'),
-    listHighlight: color(options.listHighlight, 'subtle'),
+    // Not `subtle` or `inactive`: the desktop app draws those as greys as light as the
+    // line's own text. It draws this one as a veil over the list's background.
+    listHighlight: color(options.listHighlight, 'promptBorder'),
   }
 }
 

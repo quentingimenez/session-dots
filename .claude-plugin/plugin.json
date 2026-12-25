@@ -1,6 +1,6 @@
 {
   "name": "session-dots",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session",
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -175,7 +175,7 @@
       "type": "string",
       "title": "List: line under the pointer",
       "description": "The background of the list's line under the pointer: a hex color or a key of your theme",
-      "default": "subtle"
+      "default": "promptBorder"
     }
   }
 }
