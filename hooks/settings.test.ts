@@ -24,7 +24,7 @@ const DEFAULTS = {
     prs: { color: '#3fb950', glyph: '↑' },
   },
   listBackground: 'inverseText',
-  listHighlight: 'subtle',
+  listHighlight: 'promptBorder',
 }
 
 test('with nothing set, every setting has its default', () => {
@@ -167,7 +167,7 @@ test('a color is a hex value or a name, anything else leaves the default', () =>
   expect(color(`a${'b'.repeat(31)}`)).toBe(`a${'b'.repeat(31)}`)
   expect(color(`a${'b'.repeat(32)}`)).toBe('#3fb950')
   expect(settingsFrom({ listBackground: 'no good' }).listBackground).toBe('inverseText')
-  expect(settingsFrom({ listHighlight: 'no good' }).listHighlight).toBe('subtle')
+  expect(settingsFrom({ listHighlight: 'no good' }).listHighlight).toBe('promptBorder')
 })
 
 test('a symbol is one to four characters with no blank, anything else leaves the default', () => {

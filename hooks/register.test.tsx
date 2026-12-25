@@ -882,21 +882,21 @@ test('the line of the list under the pointer is highlighted, and it alone', asyn
   await texts(ui, 3)
   await ui.pointer({ type: 'move', x: 1, y: 0 })
   await texts(ui, 6)
-  expect(await drawnOn(ui, 'subtle')).toEqual([])
+  expect(await drawnOn(ui, 'promptBorder')).toEqual([])
 
   // Rows 1 and 2 are yellow's two lines, under its title.
   await ui.pointer({ type: 'move', x: 1, y: 2 })
   for (let i = 0; i < 5; i++) await tick()
-  expect(await drawnOn(ui, 'subtle')).toEqual(['Ask second'])
+  expect(await drawnOn(ui, 'promptBorder')).toEqual(['Ask second'])
   await ui.pointer({ type: 'move', x: 1, y: 1 })
   for (let i = 0; i < 5; i++) await tick()
-  expect(await drawnOn(ui, 'subtle')).toEqual(['repoA · Ask first'])
+  expect(await drawnOn(ui, 'promptBorder')).toEqual(['repoA · Ask first'])
 
   // Back on the pill (row 3, from cell 12), the list stays and no line is lit.
   await ui.pointer({ type: 'move', x: 12 + 1, y: 3 })
   for (let i = 0; i < 5; i++) await tick()
   expect((await shown(ui))[0]).toBe('Waiting for an answer')
-  expect(await drawnOn(ui, 'subtle')).toEqual([])
+  expect(await drawnOn(ui, 'promptBorder')).toEqual([])
   await ui.unmount()
 })
 
@@ -1437,7 +1437,7 @@ test('the hover list is drawn on the colors set for it', { options: { listBackgr
   await ui.pointer({ type: 'move', x: 1, y: 2 })
   for (let i = 0; i < 5; i++) await tick()
   expect(await drawnOn(ui, '#dddddd')).toEqual(['Ask second'])
-  expect(await drawnOn(ui, 'subtle')).toEqual([])
+  expect(await drawnOn(ui, 'promptBorder')).toEqual([])
   await ui.unmount()
 })
 
