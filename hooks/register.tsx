@@ -21,6 +21,25 @@ const SCAN_STARTED = 'scan-started'
 const SCAN_RESULT = 'scan-result'
 /** In the store the sessions share: the settings the last scan was claimed with (`scanSignature`). */
 const SCAN_SETTINGS = 'scan-settings'
+/**
+ * In the store the sessions share: `question:<session id>`, for each session that ended its
+ * turn on a question nobody has answered yet, with what a list needs to name it (`Asker`).
+ */
+const QUESTION = 'question:'
+/** The app's tool that ends a turn: its `ask` is the question the box under the answer shows. */
+const WRAP_UP = 'mcp__ccd_turn__wrap_up'
+/** Who sends a prompt that is not the person's, and so answers no question. */
+const NOT_THE_PERSON: readonly string[] = [
+  'task-notification',
+  'scheduled-trigger',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'plugin',
+]
 /** The wait before a failed pill is drawn anew: this long the first time, doubled each time after. */
 const RETRY_MS = 5_000
 const RETRY_MAX_MS = 300_000
@@ -64,8 +83,16 @@ type Row = {
   isArchived?: boolean
 }
 
-/** Counts the sidebar dots in the JSON array list_sessions answers, and keeps the rows. */
-export function tally(text: string): Counts {
+/** What the store keeps of a session that asked. */
+type Asker = { title: string; cwd: string; link: string }
+
+/**
+ * Counts the sidebar dots in the JSON array list_sessions answers, and keeps the rows. A
+ * session in `asking` counts as waiting whatever its dot: the app draws a question that
+ * ends a turn like any finished turn, blue and then nothing once it was read. `own` is this
+ * session when it asked: the app leaves it out of its answer.
+ */
+export function tally(text: string, asking: ReadonlySet<string>, own: SessionRef | null): Counts {
   const parsed: unknown = JSON.parse(text)
   if (!Array.isArray(parsed)) {
     return { needsInput: 0, unread: 0, error: 'unexpected answer' }
@@ -76,9 +103,10 @@ export function tally(text: string): Counts {
   const rows: SessionRef[] = []
   for (const row of parsed as Row[]) {
     if (row.isArchived) continue
-    if (row.state === 'needs_input') needsInput += 1
-    else if (row.state === 'unread') unread += 1
-    else if (row.state === 'working') working += 1
+    const state = asking.has(row.sessionId ?? '') ? 'needs_input' : (row.state ?? '')
+    if (state === 'needs_input') needsInput += 1
+    else if (state === 'unread') unread += 1
+    else if (state === 'working') working += 1
     if (row.sessionId) {
       rows.push({
         id: row.sessionId,
@@ -86,10 +114,14 @@ export function tally(text: string): Counts {
         cwd: row.cwd ?? '',
         branch: row.branch ?? '',
         prNumber: row.prNumber ?? 0,
-        state: row.state ?? '',
+        state,
         link: row.link ?? '',
       })
     }
+  }
+  if (own && !rows.some(row => row.id === own.id)) {
+    needsInput += 1
+    rows.push(own)
   }
   return { needsInput, unread, working, rows, error: null }
 }
@@ -486,20 +518,68 @@ export function opener(platform: Platform, link: string): string[] {
   return [platform === 'mac' ? 'open' : 'xdg-open', link]
 }
 
+/** The JSON one of the app's session tools answers, or undefined when it failed. */
+async function sessionsAnswer($: EngineInterface, tool: string, args: Record<string, unknown>): Promise<string | undefined> {
+  const result = await $.mcp.call(SERVER, tool, args)
+  const block = result.content.find(c => c.type === 'text')
+  return !result.isError && block?.type === 'text' ? block.text : undefined
+}
+
+/** The session the mod runs in, as the app knows it; fails where the app cannot say. */
+async function thisSession($: EngineInterface): Promise<Asker & { id: string }> {
+  const row = JSON.parse((await sessionsAnswer($, 'get_session', { session_id: 'self' })) ?? '') as Row
+  if (!row.sessionId) throw new Error('the app names no session')
+  return { id: row.sessionId, title: row.title ?? '', cwd: row.cwd ?? '', link: row.link ?? '' }
+}
+
+/** The id of the session the mod runs in, '' until it was needed. */
+type Me = { id: string }
+
+/** The sessions whose question waits, and this session's own row when it is one of them. */
+async function questions($: EngineInterface, me: Me): Promise<{ asking: Set<string>; own: SessionRef | null }> {
+  // Without the store no question is known, and every session keeps the dot the app gives it.
+  const keys = (await $.store.keys().catch(() => [])).filter(key => key.startsWith(QUESTION))
+  const asking = new Set(keys.map(key => key.slice(QUESTION.length)))
+  if (asking.size === 0) return { asking, own: null }
+  me.id ||= await thisSession($).then(self => self.id, () => '')
+  const asker = (await $.store.get(QUESTION + me.id)) as Asker | undefined
+  // No branch and no PR: this session is tied to neither, question or not.
+  return { asking, own: asker ? { ...asker, id: me.id, branch: '', prNumber: 0, state: 'needs_input' } : null }
+}
+
+/** Leaves this session's question for every session to count. */
+async function ask($: EngineInterface, me: Me): Promise<void> {
+  const { id, ...asker } = await thisSession($)
+  me.id = id
+  await $.store.set(QUESTION + id, asker)
+}
+
+/** Takes this session's question back: it was answered, or the last turn asked none. */
+async function settle($: EngineInterface, me: Me): Promise<void> {
+  me.id ||= (await thisSession($)).id
+  await $.store.delete(QUESTION + me.id)
+}
+
+/** Whether a turn starts with a prompt: alone, or on lines of its own among others. */
+const opensWith = (turn: string, prompt: string) => `\n${turn}\n`.includes(`\n${prompt}\n`)
+
 export const register: Register = (on, options) => {
   const settings = settingsFrom(options)
+  const me: Me = { id: '' }
+  /** The prompt the person typed while a turn ran, until a turn starts with it. */
+  let queued: string | null = null
 
   on('session.start', async ($, e, next) => {
     const poll = async () => {
       let value: Counts
       try {
-        const result = await $.mcp.call(SERVER, 'list_sessions', { limit: 200 })
-        const block = result.content.find(c => c.type === 'text')
-        const text = block && block.type === 'text' ? block.text : undefined
-        if (result.isError || text === undefined) {
+        const text = await sessionsAnswer($, 'list_sessions', { limit: 200 })
+        if (text === undefined) {
           value = { needsInput: 0, unread: 0, error: 'list_sessions failed' }
         } else {
-          value = tally(text)
+          // With the waiting counter off, each session keeps the dot the app gives it.
+          const { asking, own } = settings.show.waiting ? await questions($, me) : { asking: new Set<string>(), own: null }
+          value = tally(text, asking, own)
         }
       } catch (err) {
         value = { needsInput: 0, unread: 0, error: String(err) }
@@ -531,6 +611,35 @@ export const register: Register = (on, options) => {
     $.clock.every(pollMs, () => void pollBranches())
 
     return next(e)
+  })
+
+  // The wrap-up says what the turn ends on: a question that waits, or nothing. It answers the
+  // same whether or not the question could be left for the other sessions.
+  on('tool.call', { tool: WRAP_UP }, async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId !== undefined || done.deny !== undefined || done.isError) return done
+    const question = (e as { ask?: unknown }).ask
+    const isAsked = typeof question === 'string' && question.trim() !== ''
+    await (isAsked ? ask($, me) : settle($, me)).catch(() => undefined)
+    return done
+  })
+
+  // Whatever the person says next answers the question, or drops it. One typed while a turn
+  // runs may wait for that turn's end, and so for a question asked after it.
+  on('prompt.submit', async ($, e, next) => {
+    const entered = await next(e)
+    if (entered.drop !== undefined || e.isMeta || NOT_THE_PERSON.includes(e.origin.kind)) return entered
+    queued = e.turnId === undefined ? null : e.text
+    await settle($, me).catch(() => undefined)
+    return entered
+  })
+
+  on('turn.start', async ($, e, next) => {
+    const started = await next(e)
+    if (e.agentId !== undefined || queued === null || !opensWith(e.text, queued)) return started
+    queued = null
+    await settle($, me).catch(() => undefined)
+    return started
   })
 
   // A pill the app gave up on stays dead under its key until the mod is loaded again, even when

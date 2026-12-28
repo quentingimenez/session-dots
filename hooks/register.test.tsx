@@ -119,7 +119,10 @@ const BY_NUMBER = {
 }
 
 const answer = (rows: unknown) => () => ({
-  value: { content: [{ type: 'text', text: JSON.stringify(rows) }], isError: false },
+  value: {
+    content: [{ type: 'image', data: '', mimeType: 'image/png' }, { type: 'text', text: JSON.stringify(rows) }],
+    isError: false,
+  },
 })
 
 const ran = (stdout: string, exitCode = 0) => ({
@@ -193,6 +196,10 @@ type Host = {
   ranIn: Set<string>
   /** How many times the list of sessions was asked for. */
   sessionCalls: number
+  /** What the app says of the session the mod runs in; a call for it fails when left out. */
+  self?: Record<string, unknown>
+  /** What each call for one session asked for. */
+  selfCalls: string[]
 }
 
 /**
@@ -435,7 +442,13 @@ async function colored(ui: Ui, want: number) {
 }
 
 async function start($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], rows: unknown, host: Host) {
-  on('mcp.call', () => {
+  on('mcp.call', (_, e) => {
+    if (e.tool === 'get_session') {
+      host.selfCalls.push(JSON.stringify(e.args))
+      return host.self ? answer(host.self)() : { value: { content: [], isError: true } }
+    }
+    // The app lists 20 sessions unless asked for more.
+    if (e.tool !== 'list_sessions' || e.args.limit !== 200) return { value: { content: [], isError: true } }
     host.sessionCalls += 1
     return answer(rows)()
   })
@@ -457,6 +470,7 @@ const newHost = (more: Partial<Host> = {}): Host => ({
   accountInit: [],
   ranIn: new Set(),
   sessionCalls: 0,
+  selfCalls: [],
   ...more,
 })
 
@@ -585,6 +599,19 @@ async function startBlind($: Parameters<TestBody>[0], on: Parameters<TestBody>[1
 
 test('a failed session call shows a question mark', async ($, on) => {
   await startBlind($, on)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await texts(ui, 1)).toEqual(['● ?'])
+  await ui.unmount()
+})
+
+test('a failed session call shows a question mark, even when it holds a list', async ($, on) => {
+  on('mcp.call', () => ({ value: { ...answer([{ state: 'unread' }])().value, isError: true } }))
+  mock.clock(on, { now: NOW })
+  mock.store(on)
+  fakeHost(on, newHost({ quiet: true }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await texts(ui, 1)).toEqual(['● ?'])
@@ -2182,4 +2209,255 @@ test('a scan made once the wait has passed leaves its own settings for the next 
   await until(() => openCalls(host) > 0)
   expect(openCalls(host)).toBe(1)
   expect(held['scan-settings']?.value).toBe(mine)
+})
+
+/** The session the mod runs in, as get_session spells it: list_sessions leaves it out. */
+const SELF = {
+  sessionId: 'local_me',
+  title: 'Asks here',
+  cwd: `${ROOT}\\repoA`,
+  branch: 'feat/open',
+  prNumber: 12,
+  state: 'working',
+  link: 'claude://claude.ai/epitaxy/local_me',
+}
+
+const WRAP_UP = 'mcp__ccd_turn__wrap_up'
+const MINE = 'question:local_me'
+
+type Dollar = Parameters<TestBody>[0]
+type On = Parameters<TestBody>[1]
+
+/** Who sends a prompt: the person, whatever they type it in, or something else. */
+const PERSON = ['composer', 'sdk', 'bridge', 'unclassified', 'auto-continuation', 'slack-ping', 'channel'] as const
+const NOT_THE_PERSON = [
+  'task-notification',
+  'scheduled-trigger',
+  'peer',
+  'peer-send-message',
+  'projects-relay',
+  'coordinator',
+  'observer',
+  'observer-activity',
+  'plugin',
+] as const
+type Kind = (typeof PERSON)[number] | (typeof NOT_THE_PERSON)[number]
+
+/** The engine beneath a turn: the tool answers `result`, a prompt enters, a turn starts. */
+function fakeTurns(on: On, result: Record<string, unknown> = { result: 'Shown' }, dropped = false) {
+  on('tool.call', () => result as never)
+  on('prompt.submit', (_, e) => (dropped ? { drop: 'no' } : { text: e.text }))
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+}
+
+const wrapUp = ($: Dollar, args: Record<string, unknown>) => $.tool.call({ tool: WRAP_UP, ...args } as never)
+
+const say = ($: Dollar, kind: Kind, more: Record<string, unknown> = {}) =>
+  $.prompt.submit({ text: 'Yes', wait: false, origin: { kind }, ...more } as never)
+
+/** A session with nothing to do with the questions: the pill is always drawn, so a missing yellow is seen. */
+const OTHER = { sessionId: 'other', title: 'Other', state: 'unread' }
+
+/** The yellow counter's figure at the next poll, '' when it is not drawn. */
+async function yellow($: Dollar, clock: { advance: (ms: number) => Promise<unknown> }) {
+  await clock.advance(5_000)
+  await tick()
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const drawn = await colored(ui, 1)
+  await ui.unmount()
+  return String(drawn.find(([, color]) => color === '#e5b400')?.[0] ?? '')
+}
+
+const held = (title: string, id: string) => ({ title, cwd: `${ROOT}\\repoB`, link: `claude://claude.ai/epitaxy/${id}` })
+
+test('a session that ended its turn on a question counts as waiting, read or not', async ($, on) => {
+  const row = (id: string, state: string) => ({ sessionId: id, title: id, cwd: '', state, link: '' })
+  const rows = [row('read', 'idle'), row('new', 'unread'), row('busy', 'working'), row('dot', 'needs_input'), row('other', 'unread')]
+  const asked = ['read', 'new', 'busy', 'dot', 'gone']
+  const store = Object.fromEntries(asked.map(id => [`question:${id}`, held(id, id)]))
+  await start($, on, rows, newHost({ quiet: true, store }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  // Each is counted once: `dot` was yellow already, `gone` is no session of the list.
+  expect(await texts(ui, 2)).toEqual(['● 4', '● 1'])
+  expect(await listOf(ui, ['● 4', '● 1'], 0, 4)).toEqual(['Waiting for an answer', 'read', 'new', 'busy', 'dot'])
+  await ui.unmount()
+})
+
+test('an archived session is not counted, whatever it asked', async ($, on) => {
+  const rows = [{ sessionId: 'old', title: 'Old', state: 'idle', isArchived: true }, { state: 'unread' }]
+  await start($, on, rows, newHost({ quiet: true, store: { 'question:old': held('Old', 'old') } }))
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await texts(ui, 1)).toEqual(['● 1'])
+  await ui.unmount()
+})
+
+test('with the waiting counter off, a session that asked keeps its own dot', { options: { showWaiting: false } }, async ($, on) => {
+  const rows = [{ sessionId: 'new', title: 'New', state: 'unread' }]
+  await start($, on, rows, newHost({ quiet: true, store: { 'question:new': held('New', 'new') } }))
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await colored(ui, 1)).toEqual([['● 1', '#3b82f6']])
+  await ui.unmount()
+})
+
+test('a question asked at the end of a turn is left for the other sessions, and counted here too', async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, self: SELF })
+  const clock = await start($, on, [{ sessionId: 'x', title: 'X', state: 'needs_input' }], host)
+  expect(await yellow($, clock)).toBe('● 1')
+  // With no question held, the session has no need to know which one it is.
+  expect(host.selfCalls).toEqual([])
+
+  await wrapUp($, { ask: 'Install it?', recap: 'Done.' })
+  expect(host.selfCalls).toEqual(['{"session_id":"self"}'])
+  expect(await yellow($, clock)).toBe('● 2')
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['● 2'], 0, 2)).toEqual(['Waiting for an answer', 'X', 'repoA · Asks here'])
+  await ui.pointer({ type: 'move', x: 1, y: 2 })
+  await ui.pointer({ type: 'down', x: 1, y: 2, button: 'left' })
+  await until(() => host.opened.length > 0)
+  expect(host.opened).toEqual([SELF.link])
+  await ui.unmount()
+})
+
+test("the session's own question is counted once if the list ever names it", async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER, SELF], newHost({ quiet: true, self: SELF }))
+  await wrapUp($, { ask: 'Install it?' })
+  expect(await yellow($, clock)).toBe('● 1')
+})
+
+test('a turn that ends on no question leaves none', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF, store: { [MINE]: held('Asks here', 'local_me') } }))
+  // Known again after a reload of the mod, from what the store holds.
+  expect(await yellow($, clock)).toBe('● 1')
+  for (const args of [{ recap: 'Done.' }, { ask: '  ' }, { ask: 3 }]) {
+    await wrapUp($, { ask: 'Install it?' })
+    expect(await yellow($, clock)).toBe('● 1')
+    await wrapUp($, args)
+    expect(await yellow($, clock)).toBe('')
+  }
+})
+
+for (const [name, result] of [
+  ['refused', { deny: 'no' }],
+  ['failed', { result: 'bad input', isError: true }],
+] as const) {
+  test(`a wrap-up that was ${name} asks nothing`, async ($, on) => {
+    fakeTurns(on, result)
+    const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+    await wrapUp($, { ask: 'Install it?' })
+    expect(await yellow($, clock)).toBe('')
+  })
+}
+
+test("another tool, or a subagent's wrap-up, asks nothing", async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+  await $.tool.call({ tool: 'mcp__other__wrap_up', ask: 'Install it?' } as never)
+  await wrapUp($, { ask: 'Install it?', agentId: 'a1' })
+  expect(await yellow($, clock)).toBe('')
+})
+
+test('a session the app cannot name leaves no question, and its wrap-up still answers', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true }))
+  expect(await wrapUp($, { ask: 'Install it?' })).toEqual(expect.objectContaining({ result: 'Shown' }))
+  expect(await yellow($, clock)).toBe('')
+})
+
+for (const kind of PERSON) {
+  test(`a prompt of mine (${kind}) answers the question`, async ($, on) => {
+    fakeTurns(on)
+    const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+    await wrapUp($, { ask: 'Install it?' })
+    expect(await yellow($, clock)).toBe('● 1')
+    await say($, kind)
+    expect(await yellow($, clock)).toBe('')
+  })
+}
+
+for (const kind of NOT_THE_PERSON) {
+  test(`a prompt that is not mine (${kind}) leaves the question waiting`, async ($, on) => {
+    fakeTurns(on)
+    const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+    await wrapUp($, { ask: 'Install it?' })
+    await say($, kind)
+    await $.turn.start({ text: 'Yes', turnId: 't2' })
+    expect(await yellow($, clock)).toBe('● 1')
+  })
+}
+
+test('a prompt the person does not see leaves the question waiting', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+  await wrapUp($, { ask: 'Install it?' })
+  await say($, 'unclassified', { isMeta: true })
+  expect(await yellow($, clock)).toBe('● 1')
+})
+
+test('a prompt that did not enter leaves the question waiting', async ($, on) => {
+  fakeTurns(on, undefined, true)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+  await wrapUp($, { ask: 'Install it?' })
+  await say($, 'composer')
+  expect(await yellow($, clock)).toBe('● 1')
+})
+
+test('a prompt typed before the question was asked answers it when its own turn starts', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+  await say($, 'composer', { text: 'And the icon?', turnId: 't1' })
+  await wrapUp($, { ask: 'Install it?' })
+  // Neither a subagent's turn nor a notification's is that prompt's.
+  await $.turn.start({ text: 'And the icon?', turnId: 'a', agentId: 'a1' })
+  await $.turn.start({ text: 'A task said: And the icon?', turnId: 't2' })
+  expect(await yellow($, clock)).toBe('● 1')
+  // Prompts typed during one turn may start the next one together.
+  await $.turn.start({ text: 'And the icon?\nAnd its color?', turnId: 't3' })
+  expect(await yellow($, clock)).toBe('')
+
+  // It answered once: the question of its own turn waits, whatever starts next.
+  await wrapUp($, { ask: 'Keep it?' })
+  await $.turn.start({ text: 'And the icon?', turnId: 't4' })
+  expect(await yellow($, clock)).toBe('● 1')
+})
+
+test('a prompt that started its own turn answers no later question', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: SELF }))
+  await say($, 'composer')
+  await wrapUp($, { ask: 'Install it?' })
+  await $.turn.start({ text: 'Yes', turnId: 't2' })
+  expect(await yellow($, clock)).toBe('● 1')
+})
+
+test('a question is taken back by a session the app could not name until then', async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, store: { [MINE]: held('Asks here', 'local_me') } })
+  const clock = await start($, on, [OTHER], host)
+  // Held, but whose it is cannot be told yet.
+  expect(await yellow($, clock)).toBe('')
+  host.self = SELF
+  await say($, 'composer')
+  expect(await yellow($, clock)).toBe('')
+})
+
+test('a session the app gives no title is listed as untitled', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: { sessionId: 'local_me' } }))
+  await wrapUp($, { ask: 'Install it?' })
+  expect(await yellow($, clock)).toBe('● 1')
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['● 1', '● 1'], 0, 1)).toEqual(['Waiting for an answer', 'untitled'])
+  await ui.unmount()
+})
+
+test('an answer that names no session leaves no question', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: { title: 'No id' } }))
+  await wrapUp($, { ask: 'Install it?' })
+  expect(await yellow($, clock)).toBe('')
 })
