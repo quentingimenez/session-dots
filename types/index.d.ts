@@ -7,14 +7,17 @@ export type SessionRef = {
   branch: string
   /** Its newest PR, 0 when none. */
   prNumber: number
-  /** Its sidebar state: needs_input, unread, working, idle or failed. Absent before 0.6.0. */
+  /**
+   * Its sidebar state: needs_input, unread, working, idle or failed. From 0.12.0, needs_input
+   * too when it ended its turn on a question nobody has answered. Absent before 0.6.0.
+   */
   state?: string
   /** The claude:// link that opens it, '' when the organization turned links off. */
   link: string
 }
 
 export type Counts = {
-  /** Sessions whose sidebar dot is yellow: an approval or a question waits. */
+  /** Sessions where an approval or a question waits, one that ended a turn included from 0.12.0. */
   needsInput: number
   /** Sessions whose sidebar dot is blue: finished, not read yet. */
   unread: number

@@ -1,6 +1,6 @@
 {
   "name": "session-dots",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session",
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -78,7 +78,7 @@
     "showWaiting": {
       "type": "boolean",
       "title": "Count waiting sessions",
-      "description": "Show the counter of sessions waiting for an approval or an answer",
+      "description": "Show the counter of sessions waiting for an approval or an answer, a question that ended a turn included",
       "default": true
     },
     "showUnread": {

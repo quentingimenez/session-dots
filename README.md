@@ -11,6 +11,11 @@ at a glance which sessions and branches wait for you.
 | purple `⎇` | local branches with your commits, no pull request, and not on the default branch |
 | green `↑` | your open pull requests: those of the account `gh` is signed in to |
 
+The app shows a question that ends a turn, the one in the box with buttons under the answer, as
+a finished turn: blue, then nothing once it was read. The mod keeps such a session yellow until
+you write in it again, this session included. Closing the box without an answer does not count
+as one: the mod cannot see it. A session has to run the mod for its questions to be known.
+
 Hover a counter to list what it counts, click a line to open its session. A counter at zero is
 hidden, and a `?` means its source could not be read.
 
