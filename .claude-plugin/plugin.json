@@ -1,6 +1,6 @@
 {
   "name": "session-dots",
-  "version": "0.14.1",
+  "version": "0.15.0",
   "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session",
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -109,7 +109,7 @@
       "type": "string",
       "title": "Waiting: color",
       "description": "A hex color or a key of your theme, such as warning",
-      "default": "#e5b400"
+      "default": "warning"
     },
     "waitingGlyph": {
       "type": "string",
@@ -121,7 +121,7 @@
       "type": "string",
       "title": "Finished: color",
       "description": "A hex color or a key of your theme, such as suggestion",
-      "default": "#3b82f6"
+      "default": "suggestion"
     },
     "unreadGlyph": {
       "type": "string",
@@ -132,8 +132,8 @@
     "workingColor": {
       "type": "string",
       "title": "At work: color",
-      "description": "A hex color or a key of your theme, such as inactive",
-      "default": "#9ca3af"
+      "description": "A hex color or a key of your theme, such as text or inactive",
+      "default": "text"
     },
     "workingGlyph": {
       "type": "string",
@@ -145,19 +145,19 @@
       "type": "string",
       "title": "Branches: color",
       "description": "A hex color or a key of your theme, such as merged",
-      "default": "#a371f7"
+      "default": "merged"
     },
     "branchesGlyph": {
       "type": "string",
       "title": "Branches: symbol",
       "description": "One to four characters drawn before the count",
-      "default": "⎇"
+      "default": "⋎"
     },
     "prsColor": {
       "type": "string",
       "title": "Open PRs: color",
       "description": "A hex color or a key of your theme, such as success",
-      "default": "#3fb950"
+      "default": "success"
     },
     "prsGlyph": {
       "type": "string",
@@ -165,17 +165,24 @@
       "description": "One to four characters drawn before the count",
       "default": "↑"
     },
+    "listLayout": {
+      "type": "string",
+      "title": "List: repositories",
+      "description": "How the hover lists tell repositories apart: columns writes each line's repository beside it, in its own color; groups puts the lines of a repository under its name, with a stripe of its color",
+      "default": "columns",
+      "options": ["columns", "groups"]
+    },
     "listBackground": {
       "type": "string",
       "title": "List: background",
       "description": "The background of the hover list: a hex color or a key of your theme",
-      "default": "inverseText"
+      "default": "#80808033"
     },
     "listHighlight": {
       "type": "string",
       "title": "List: line under the pointer",
       "description": "The background of the list's line under the pointer: a hex color or a key of your theme",
-      "default": "promptBorder"
+      "default": "#80808044"
     }
   }
 }

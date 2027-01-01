@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { BranchRef, Branches, Counts, PrRef, RepoRef, SessionRef } from '../types'
-import { branchEntries, failedEntries, prEntries, stateEntries } from './pill-model'
+import { branchEntries, failedEntries, painted, prEntries, stateEntries } from './pill-model'
 import type { PillItem, Places } from './pill-model'
 import { scanSignature, settingsFrom } from './settings'
 import type { Counter, PrScope, Settings } from './settings'
@@ -458,6 +458,10 @@ export function pillItems(
   s: Settings,
   roots: readonly string[],
 ): PillItem[] {
+  return painted(unpainted(sessions, work, s, roots))
+}
+
+function unpainted(sessions: Counts | null, work: Branches | null, s: Settings, roots: readonly string[]): PillItem[] {
   const texts = TEXTS[s.language]
   const items: PillItem[] = []
   const counter = (key: string, look: Counter, figure: string, isDim = false): PillItem => ({
@@ -830,6 +834,7 @@ export const register: Register = (on, options) => {
     const props = {
       items,
       rows: e.props.floatRows,
+      listLayout: settings.listLayout,
       listBackground: settings.listBackground,
       listHighlight: settings.listHighlight,
     }

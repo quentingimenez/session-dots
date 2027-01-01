@@ -13,6 +13,8 @@ export type BranchScope = 'mine' | 'all'
 export type Counter = 'waiting' | 'unread' | 'working' | 'branches' | 'prs'
 /** How one counter is drawn. */
 export type Look = { color: string; glyph: string }
+/** How a hover list tells repositories apart: a column of their names, or a heading over the lines of each. */
+export type ListLayout = 'columns' | 'groups'
 
 export type Settings = {
   /** The code folders as set: one or more, separated by `;`. */
@@ -34,6 +36,7 @@ export type Settings = {
   language: Language
   show: Record<Counter, boolean>
   look: Record<Counter, Look>
+  listLayout: ListLayout
   /** The hover list's background, and that of its line under the pointer. */
   listBackground: string
   listHighlight: string
@@ -41,12 +44,14 @@ export type Settings = {
 
 type Value = PluginOptions[string] | undefined
 
+// Keys of the theme, which follow the one the person uses: no single hex color reads well on
+// a dark page and on a light one.
 const DEFAULT_LOOK: Record<Counter, Look> = {
-  waiting: { color: '#e5b400', glyph: '●' },
-  unread: { color: '#3b82f6', glyph: '●' },
-  working: { color: '#9ca3af', glyph: '●' },
-  branches: { color: '#a371f7', glyph: '⎇' },
-  prs: { color: '#3fb950', glyph: '↑' },
+  waiting: { color: 'warning', glyph: '●' },
+  unread: { color: 'suggestion', glyph: '●' },
+  working: { color: 'text', glyph: '●' },
+  branches: { color: 'merged', glyph: '⋎' },
+  prs: { color: 'success', glyph: '↑' },
 }
 
 const HEX = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i
@@ -127,10 +132,14 @@ export function settingsFrom(options: PluginOptions): Settings {
       branches: look('branches'),
       prs: look('prs'),
     },
-    listBackground: color(options.listBackground, 'inverseText'),
-    // Not `subtle` or `inactive`: the desktop app draws those as greys as light as the
-    // line's own text. It draws this one as a veil over the list's background.
-    listHighlight: color(options.listHighlight, 'promptBorder'),
+    listLayout: choice(options.listLayout, ['columns', 'groups'], 'columns'),
+    // A grey veil over the theme's own ground: it lifts the list off a dark page as off a
+    // light one, and no key the app knows does.
+    listBackground: color(options.listBackground, '#80808033'),
+    // A second veil, over the first. `promptBorder`, a veil too, is so light there that the
+    // line's text stands out less (4.4 measured); `subtle` and `inactive` are greys as light
+    // as that text.
+    listHighlight: color(options.listHighlight, '#80808044'),
   }
 }
 

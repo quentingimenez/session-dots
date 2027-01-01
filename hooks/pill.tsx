@@ -3,8 +3,10 @@
 
 import type { ClientModule } from 'claude-code'
 
-import { BAR, CLOSED, GAP, LIST_PAD, cells, dragged, layout, moved, pressTarget, pressed } from './pill-model'
-import type { PillProps, PillState } from './pill-model'
+import {
+  BAR, CLOSED, GAP, LIST_PAD, REPO_GAP, cells, dragged, headingOf, layout, moved, pressTarget, pressed,
+} from './pill-model'
+import type { Entry, Line, PillProps, PillState } from './pill-model'
 
 /** U+2800, the empty braille cell: one blank cell that is no space, so it takes the pointer. */
 const BLANK = '⠀'
@@ -44,11 +46,71 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
   })
 
   const { list } = layout(props, state)
+  const isGrouped = props.listLayout === 'groups'
+  // Rows have no padding at their right: the app cuts a text that fills its box to the cell, so
+  // the blank cell there is left to the text, which the model never counts in it.
   const arrow = (glyph: string, left: number, y: number) => (
-    <Box paddingX={LIST_PAD} backgroundColor={state.row === y && left > 0 ? props.listHighlight : undefined}>
-      <Text dimColor={left === 0}>{left > 0 ? `${glyph} ${left}` : glyph}</Text>
+    <Box key={`arrow-${glyph}`} paddingLeft={LIST_PAD} backgroundColor={state.row === y && left > 0 ? props.listHighlight : undefined}>
+      <Text color="text" dimColor={left === 0}>{left > 0 ? `${glyph} ${left}` : glyph}</Text>
     </Box>
   )
+
+  // What a line says: what it names, then what is said of it, grey when that is "no session".
+  // Grey by its key and not `dimColor`, which the desktop app draws darker than that.
+  const words = (entry: Entry, isLit: boolean) => {
+    const isGrey = entry.sessionId === '' && !isLit
+    return (
+      <Text color="text" wrap="truncate-end">
+        {entry.name}
+        <Text color={isGrey ? 'inactive' : 'text'}>{entry.name !== '' && entry.detail !== '' ? ` · ${entry.detail}` : entry.detail}</Text>
+      </Text>
+    )
+  }
+
+  // In groups, a stripe down the edge keeps a group's color once its heading is scrolled away.
+  // It is laid over the padding: it takes no cell, so what the model counts stays true.
+  const stripe = (color: string) =>
+    isGrouped && color !== '' && (
+      <Box position="absolute" top={0} left={0} width={0.5} height={1} backgroundColor={color} />
+    )
+
+  const row = (line: Line, i: number, { first, lead, width, bar }: NonNullable<typeof list>) => {
+    if (line.kind === 'heading') {
+      return (
+        <Box key={`heading-${i}`} paddingLeft={LIST_PAD}>
+          {stripe(line.color)}
+          <Text color={line.color} weight="bold" wrap="truncate-end">
+            {headingOf(line)}
+          </Text>
+        </Box>
+      )
+    }
+    const { entry } = line
+    const isLit = state.row === first + i
+    const isInColumn = !isGrouped && lead > 0
+    return (
+      <Box
+        key={`line-${i}`}
+        flexDirection="row"
+        paddingLeft={LIST_PAD + (isGrouped ? lead : 0)}
+        backgroundColor={isLit ? props.listHighlight : undefined}
+      >
+        {stripe(entry.color)}
+        {isInColumn && (
+          <Box key="repo" width={lead} paddingRight={REPO_GAP - 1} flexShrink={0}>
+            {entry.repo !== '' && (
+              <Text color={entry.color} weight="bold" wrap="truncate-end">
+                {entry.repo}
+              </Text>
+            )}
+          </Box>
+        )}
+        <Box key="text" width={width - (bar ? BAR : 0) - LIST_PAD - lead} flexShrink={0}>
+          {words(entry, isLit)}
+        </Box>
+      </Box>
+    )
+  }
 
   // The pointer comes in cells of one digit's width, and the model counts one cell per
   // character, but a symbol such as "⎇" or BLANK is drawn wider than that. Each word gets
@@ -61,10 +123,12 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
       return (
         <Box width={cells(word) + (isLast ? 0 : 1)} flexShrink={0} flexDirection="row">
           <Box flexShrink={0}>
-            <Text {...style}>{word}</Text>
+            <Text {...style} weight="bold">
+              {word}
+            </Text>
           </Box>
           {!isLast && (
-            <Text {...style} wrap="clip">
+            <Text {...style} weight="bold" wrap="clip">
               {BLANK}
             </Text>
           )}
@@ -75,34 +139,29 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
   return (
     <Box flexDirection="column" alignItems="flex-end">
       {list && (
-        <Box key="list" width={list.width} flexDirection="column" backgroundColor={props.listBackground}>
-          <Box paddingX={LIST_PAD}>
-            <Text dimColor wrap="truncate-end">
-              {list.title}
-            </Text>
-          </Box>
-          {list.bar && arrow('▲', list.above, 1)}
-          <Box flexDirection="row">
-            {/* Each line keeps its own padding, so a lit line is lit edge to edge. */}
-            <Box key="lines" width={list.width - (list.bar ? BAR : 0)} flexShrink={0} flexDirection="column">
-              {list.entries.map((entry, i) => {
-                const isLit = state.row === list.first + i
-                return (
-                  <Box paddingX={LIST_PAD} backgroundColor={isLit ? props.listHighlight : undefined}>
-                    <Text dimColor={entry.sessionId === '' && !isLit} wrap="truncate-end">
-                      {entry.label}
-                    </Text>
-                  </Box>
-                )
-              })}
+        // The ground is opaque, for a list whose own background is see-through: the
+        // conversation is under it.
+        <Box key="ground" width={list.width} backgroundColor="inverseText">
+          <Box key="list" width={list.width} flexDirection="column" backgroundColor={props.listBackground}>
+            <Box key="title-0" paddingLeft={LIST_PAD}>
+              <Text color="text" weight="bold" wrap="truncate-end">
+                {list.title}
+              </Text>
             </Box>
-            {list.bar && (
-              <Box key="bar" width={BAR} height={list.entries.length} flexShrink={0} backgroundColor={props.listHighlight}>
-                <Box position="absolute" top={list.bar.thumb} left={0} width={BAR} height={list.bar.size} backgroundColor="inactive" />
+            {list.bar && arrow('▲', list.above, 1)}
+            <Box flexDirection="row">
+              {/* Each line keeps its own padding, so a lit line is lit edge to edge. */}
+              <Box key="lines" width={list.width - (list.bar ? BAR : 0)} flexShrink={0} flexDirection="column">
+                {list.lines.map((line, i) => row(line, i, list))}
               </Box>
-            )}
+              {list.bar && (
+                <Box key="bar" width={BAR} height={list.lines.length} flexShrink={0} backgroundColor={props.listHighlight}>
+                  <Box position="absolute" top={list.bar.thumb} left={0} width={BAR} height={list.bar.size} backgroundColor="inactive" />
+                </Box>
+              )}
+            </Box>
+            {list.bar && arrow('▼', list.below, list.first + list.lines.length)}
           </Box>
-          {list.bar && arrow('▼', list.below, list.first + list.entries.length)}
         </Box>
       )}
       {/* The desktop passes the pointer through layout gaps and through every space

@@ -20,6 +20,7 @@ import {
   unixOf,
   unmergedBranches,
 } from './register'
+import { REPO_COLORS, listFor, repoColors, textOf } from './pill-model'
 import { scanSignature, settingsFrom } from './settings'
 
 // The gutter the desktop gave in a real session: one column, room to float.
@@ -424,18 +425,24 @@ function textsIn(of: unknown): Drawn[] {
   return el.type === 'Text' ? [el] : (el.children ?? []).flatMap(textsIn)
 }
 
+/** What an element reads, the Texts inside a Text included. */
+const wordsOf = (of: unknown): string =>
+  typeof of === 'object' && of !== null ? ((of as Drawn).children ?? []).map(wordsOf).join('') : String(of ?? '')
+
+/** What a line of the list reads: its Texts, a space between two. */
+const lineOf = (box: unknown) => textsIn(box).map(wordsOf).join(' ')
+
+/** The rows of the open list, each a box of its own: title, arrows, headings and lines. */
+async function listRows(ui: Ui) {
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  return boxes.filter(b => /^(title|arrow|heading|line)-/.test(b.key ?? ''))
+}
+
 /** The pill's words: the open list's title and lines, then the counters. */
 async function shown(ui: Ui) {
   const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
-  const list = await listTexts(ui)
   const items = boxes.filter(b => b.key?.startsWith('counter-'))
-  return [...list.map(t => t.children.join('')), ...items.map(b => plain(b.text))]
-}
-
-/** The open list's Texts: its title, then its lines. */
-async function listTexts(ui: Ui) {
-  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
-  return boxes.filter(b => b.key === 'list').flatMap(textsIn)
+  return [...(await listRows(ui)).map(lineOf), ...items.map(b => plain(b.text))]
 }
 
 /** Waits until the drawing holds `want` texts (or a second has passed), then answers them. */
@@ -615,7 +622,7 @@ test('the pill counts sessions, then branches without a PR, then open PRs', asyn
     // Yellow (waiting), blue (unread), grey (working), purple (branches with no PR), green
     // (my open PRs). repoA's feat/open has open PR #12: it is the green counter's, not the
     // purple's. feat/theirs has a collaborator's open PR: it is neither's.
-    expect(await texts(ui, 5)).toEqual(['● 3', '● 2', '● 4', '⎇ 1', '↑ 1'])
+    expect(await texts(ui, 5)).toEqual(['● 3', '● 2', '● 4', '⋎ 1', '↑ 1'])
     await ui.unmount()
   }
 })
@@ -679,7 +686,7 @@ test('a failed GitHub call shows a question mark, not a count that may be wrong'
   await start($, on, [{ state: 'idle' }], newHost({ ghFails: true }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 1)).toEqual(['⎇ ?'])
+  expect(await texts(ui, 1)).toEqual(['⋎ ?'])
   await ui.unmount()
 })
 
@@ -687,7 +694,7 @@ test("an account gh cannot name shows a question mark, not everyone's PRs", asyn
   await start($, on, [{ state: 'idle' }], newHost({ whoFails: true }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 1)).toEqual(['⎇ ?'])
+  expect(await texts(ui, 1)).toEqual(['⋎ ?'])
   await ui.unmount()
 })
 
@@ -695,22 +702,22 @@ test('hovering the purple counter lists the branches without a PR and their sess
   await start($, on, LINKED, newHost())
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  // The pill reads "⎇ 1 ↑ 1": the purple counter takes cells 0 to 2 of row 0.
-  expect(await texts(ui, 2)).toEqual(['⎇ 1', '↑ 1'])
+  // The pill reads "⋎ 1 ↑ 1": the purple counter takes cells 0 to 2 of row 0.
+  expect(await texts(ui, 2)).toEqual(['⋎ 1', '↑ 1'])
   await ui.pointer({ type: 'move', x: 1, y: 0 })
 
   // The session in repoB's own folder (s2) is not tied: only the worktree on wip is.
   expect(await texts(ui, 4)).toEqual([
     'Branches with no PR, not on the default branch',
-    'repoB/wip · Wip worktree',
-    '⎇ 1',
+    'repoB wip · Wip worktree',
+    '⋎ 1',
     '↑ 1',
   ])
 
   // Leaving the pill takes the list away.
   await ui.pointer({ type: 'leave', x: 0, y: 0 })
   await until(() => false)
-  expect((await shown(ui))).toEqual(['⎇ 1', '↑ 1'])
+  expect((await shown(ui))).toEqual(['⋎ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -740,12 +747,12 @@ test("hovering the green counter lists my open PRs, not a collaborator's or a bo
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await texts(ui, 2)
-  // "↑ 1" takes cells 4 to 6 of "⎇ 1 ↑ 1".
+  // "↑ 1" takes cells 4 to 6 of "⋎ 1 ↑ 1".
   await ui.pointer({ type: 'move', x: 5, y: 0 })
 
   // Of repoA's four open PRs only #12 is the signed-in account's.
   // s4, repoB's worktree on a branch named like the PR's, is not tied to repoA's PR.
-  expect(await texts(ui, 4)).toEqual(['Open PRs, not merged yet', 'repoA #12 · Work on open', '⎇ 1', '↑ 1'])
+  expect(await texts(ui, 4)).toEqual(['Open PRs, not merged yet', 'repoA #12 · Work on open', '⋎ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -760,7 +767,7 @@ test('a session is tied to an open PR by its number alone', async ($, on) => {
     'Open PRs, not merged yet',
     'repoA #12 · Work on open',
     'repoA #12 · PR follow-up',
-    '⎇ 1',
+    '⋎ 1',
     '↑ 1',
   ])
   await ui.unmount()
@@ -823,7 +830,7 @@ test('a value stored by an earlier version still draws', async ($, on) => {
   on('state.get', (_, e) => ({ value: { value: stored[e.key], version: e.key in stored ? 1 : 0 } }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 2)).toEqual(['● 1', '⎇ 1'])
+  expect(await texts(ui, 2)).toEqual(['● 1', '⋎ 1'])
   await ui.unmount()
 })
 
@@ -858,8 +865,8 @@ test('what 0.10 stored is still tied to its sessions: a repository named, with n
   on('state.get', (_, e) => ({ value: { value: stored[e.key], version: e.key in stored ? 1 : 0 } }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  const pill = ['⎇ 1', '↑ 1']
-  expect(await listOf(ui, pill, 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB/wip · Wip worktree'])
+  const pill = ['⋎ 1', '↑ 1']
+  expect(await listOf(ui, pill, 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB wip · Wip worktree'])
   expect(await listOf(ui, pill, 1, 1)).toEqual(['Open PRs, not merged yet', 'repoA #12 · Work on open'])
   await ui.unmount()
 })
@@ -884,7 +891,7 @@ test('hovering each dot lists its sessions', async ($, on) => {
   await ui.pointer({ type: 'move', x: 1, y: 0 })
   expect(await texts(ui, 6)).toEqual([
     'Waiting for an answer',
-    'repoA · Ask first',
+    'repoA Ask first',
     'Ask second',
     '● 2',
     '● 1',
@@ -893,10 +900,10 @@ test('hovering each dot lists its sessions', async ($, on) => {
   // The list grows up and left from the pill, which stays put on screen: with yellow's list
   // open (23 cells wide: its title and padding) the 11-cell pill starts at cell 12 of row 3.
   await ui.pointer({ type: 'move', x: 12 + 5, y: 3 })
-  expect(await texts(ui, 5)).toEqual(['Finished, not read yet', 'repoB · Done', '● 2', '● 1', '● 1'])
+  expect(await texts(ui, 5)).toEqual(['Finished, not read yet', 'repoB Done', '● 2', '● 1', '● 1'])
   // Blue's list is 24 cells wide, one line long: the pill starts at cell 13 of row 2.
   await ui.pointer({ type: 'move', x: 13 + 9, y: 2 })
-  expect(await texts(ui, 5)).toEqual(['At work', 'repoA · Busy', '● 2', '● 1', '● 1'])
+  expect(await texts(ui, 5)).toEqual(['At work', 'repoA Busy', '● 2', '● 1', '● 1'])
   await ui.unmount()
 })
 
@@ -937,24 +944,24 @@ test('the pill row holds no space, so the app hands over the pointer on every ce
   await ui.unmount()
 })
 
-// The app answers the pointer in cells of one digit's width. "⎇" and U+2800 are drawn
+// The app answers the pointer in cells of one digit's width. Symbols such as "⎇" and U+2800 are drawn
 // wider than that (seen in the app, 2027-01-01: 12 cells drawn 14 wide), so a row laid out
 // by its glyphs puts its leftmost counter outside the cells the model gives it.
 test('every part of the row is as wide as the model says, however wide its glyphs are', async ($, on) => {
   await start($, on, DOTTED, newHost())
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  const pill = ['● 2', '● 1', '● 1', '⎇ 1', '↑ 1']
+  const pill = ['● 2', '● 1', '● 1', '⋎ 1', '↑ 1']
   expect(await settled(ui, pill)).toEqual(pill)
   const all = await ui.findAll({ type: 'Box', in: 'pill' })
   const parts = all.filter(b => b.props.width !== undefined)
   const counter = (symbol: string, count: string) => [[`${symbol}⠀`, 2, 0], [count, 1, 0]]
   const gap = ['⠀', 1, 0]
   expect(parts.map(b => [b.text, b.props.width, b.props.flexShrink])).toEqual([
-    ...counter('●', '2'), gap, ...counter('●', '1'), gap, ...counter('●', '1'), gap, ...counter('⎇', '1'), gap, ...counter('↑', '1'),
+    ...counter('●', '2'), gap, ...counter('●', '1'), gap, ...counter('●', '1'), gap, ...counter('⋎', '1'), gap, ...counter('↑', '1'),
   ])
   // In a symbol's two cells the blank is cut, never the symbol.
-  const symbols = all.filter(b => b.text === '⎇' && b.key === undefined)
+  const symbols = all.filter(b => b.text === '⋎' && b.key === undefined)
   expect(symbols.map(b => b.props.flexShrink)).toEqual([0])
   const wraps = (await ui.findAll(Q)).map(t => [t.text, t.props.wrap])
   expect(wraps.slice(-3)).toEqual([['↑', undefined], ['⠀', 'clip'], ['1', undefined]])
@@ -992,8 +999,8 @@ test('the open list is as wide as the model says, and cuts a label drawn wider',
   const list = (await ui.findAll({ type: 'Box', in: 'pill' })).find(b => b.key === 'list')
   // "Waiting for an answer", its widest line, and a cell of padding each side.
   expect(list?.props.width).toBe(21 + 2)
-  const labels = (await ui.findAll(Q)).filter(t => [...t.text].length > 1)
-  expect(labels.map(t => t.props.wrap)).toEqual(['truncate-end', 'truncate-end', 'truncate-end'])
+  const wraps = (await listRows(ui)).flatMap(textsIn).map(t => [wordsOf(t), t.props.wrap])
+  expect(wraps).toEqual(['Waiting for an answer', 'repoA', 'Ask first', 'Ask second'].map(text => [text, 'truncate-end']))
   await ui.unmount()
 })
 
@@ -1009,14 +1016,14 @@ test('the blank between two counters keeps the open list', async ($, on) => {
   for (let i = 0; i < 5; i++) await tick()
   expect((await shown(ui))[0]).toBe('Waiting for an answer')
   await ui.pointer({ type: 'move', x: 12 + 4, y: 3 })
-  expect(await texts(ui, 5)).toEqual(['Finished, not read yet', 'repoB · Done', '● 2', '● 1', '● 1'])
+  expect(await texts(ui, 5)).toEqual(['Finished, not read yet', 'repoB Done', '● 2', '● 1', '● 1'])
   await ui.unmount()
 })
 
 /** The boxes of the pill drawn on `color`: their texts. */
 async function drawnOn(ui: Ui, color: string) {
   const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
-  return boxes.filter(b => b.props.backgroundColor === color).map(b => b.text)
+  return boxes.filter(b => b.props.backgroundColor === color).map(lineOf)
 }
 
 test('the line of the list under the pointer is highlighted, and it alone', async ($, on) => {
@@ -1026,21 +1033,21 @@ test('the line of the list under the pointer is highlighted, and it alone', asyn
   await texts(ui, 3)
   await ui.pointer({ type: 'move', x: 1, y: 0 })
   await texts(ui, 6)
-  expect(await drawnOn(ui, 'promptBorder')).toEqual([])
+  expect(await drawnOn(ui, '#80808044')).toEqual([])
 
   // Rows 1 and 2 are yellow's two lines, under its title.
   await ui.pointer({ type: 'move', x: 1, y: 2 })
   for (let i = 0; i < 5; i++) await tick()
-  expect(await drawnOn(ui, 'promptBorder')).toEqual(['Ask second'])
+  expect(await drawnOn(ui, '#80808044')).toEqual(['Ask second'])
   await ui.pointer({ type: 'move', x: 1, y: 1 })
   for (let i = 0; i < 5; i++) await tick()
-  expect(await drawnOn(ui, 'promptBorder')).toEqual(['repoA · Ask first'])
+  expect(await drawnOn(ui, '#80808044')).toEqual(['repoA Ask first'])
 
   // Back on the pill (row 3, from cell 12), the list stays and no line is lit.
   await ui.pointer({ type: 'move', x: 12 + 1, y: 3 })
   for (let i = 0; i < 5; i++) await tick()
   expect((await shown(ui))[0]).toBe('Waiting for an answer')
-  expect(await drawnOn(ui, 'promptBorder')).toEqual([])
+  expect(await drawnOn(ui, '#80808044')).toEqual([])
   await ui.unmount()
 })
 
@@ -1081,7 +1088,7 @@ async function long($: Dollar, on: On, host = newHost({ quiet: true }), cell: ty
 }
 
 /** The rows lit under the pointer; the track of the bar, drawn on the same color, holds no text. */
-const lit = async (ui: Ui) => (await drawnOn(ui, 'promptBorder')).filter(text => text !== '')
+const lit = async (ui: Ui) => (await drawnOn(ui, '#80808044')).filter(text => text !== '')
 
 /** The bar of the open list: its track, and the thumb in it. */
 async function bar(ui: Ui) {
@@ -1173,7 +1180,7 @@ test('in a scrolled list, the line under the pointer is the one lit and the one 
 test('an arrow is lit under the pointer while it leads somewhere, and dim when it does not', async ($, on) => {
   const ui = await long($, on)
   const dim = async () =>
-    (await listTexts(ui)).filter(t => /^[▲▼]/.test(t.children.join(''))).map(t => t.props.dimColor)
+    (await listRows(ui)).filter(b => b.key?.startsWith('arrow-')).flatMap(textsIn).map(t => t.props.dimColor)
   expect(await dim()).toEqual([true, false])
   await ui.pointer({ type: 'move', ...UP })
   expect(await lit(ui)).toEqual([])
@@ -1210,7 +1217,7 @@ test('the bar of a cut list says how much of it shows, and where', async ($, on)
   const ui = await long($, on)
   // Ten lines of thirty: a thumb of three rows, in a track beside the lines alone.
   expect(await bar(ui)).toMatchObject({
-    track: { width: 2, height: 10, flexShrink: 0, backgroundColor: 'promptBorder' },
+    track: { width: 2, height: 10, flexShrink: 0, backgroundColor: '#80808044' },
     thumb: { position: 'absolute', top: 0, left: 0, width: 2, height: 3, backgroundColor: 'inactive' },
   })
   const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
@@ -1325,15 +1332,15 @@ test('the title keeps the open list, and the free cells of the pill\'s row close
 test('a line is lit from one edge of its list to the other, and not beside it', async ($, on) => {
   await start($, on, DOTTED, newHost())
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  const pill = ['● 2', '● 1', '● 1', '⎇ 1', '↑ 1']
+  const pill = ['● 2', '● 1', '● 1', '⋎ 1', '↑ 1']
   await settled(ui, pill)
-  // Grey's list is 14 cells wide, right-aligned over a pill of 19.
+  // Grey's list is 13 cells wide, right-aligned over a pill of 19.
   await ui.pointer({ type: 'move', x: 9, y: 0 })
-  expect((await shown(ui))[1]).toBe('repoA · Busy')
+  expect((await shown(ui))[1]).toBe('repoA Busy')
   // With a button down, the app reports the pointer past the edges too.
-  for (const [x, isLit] of [[4, false], [5, true], [18, true], [19, false], [-1, false]] as const) {
+  for (const [x, isLit] of [[5, false], [6, true], [18, true], [19, false], [-1, false]] as const) {
     await ui.pointer({ type: 'move', x, y: 1, button: 'right' })
-    expect([x, await lit(ui)]).toEqual([x, isLit ? ['repoA · Busy'] : []])
+    expect([x, await lit(ui)]).toEqual([x, isLit ? ['repoA Busy'] : []])
   }
   await ui.unmount()
 })
@@ -1407,7 +1414,7 @@ test("a session shows another session's recent scan without asking GitHub", asyn
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 1)).toEqual(['⎇ 2'])
+  expect(await texts(ui, 1)).toEqual(['⋎ 2'])
   expect(host.ghCalls).toEqual([])
   await ui.unmount()
 })
@@ -1417,7 +1424,7 @@ test('a scan a minute old is made again', async ($, on) => {
   await start($, on, [], host)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 2)).toEqual(['⎇ 1', '↑ 1'])
+  expect(await texts(ui, 2)).toEqual(['⋎ 1', '↑ 1'])
   expect(openCalls(host)).toBe(1)
   // The account is asked for once a scan, not once a repository.
   expect(whoCalls(host)).toBe(1)
@@ -1432,7 +1439,7 @@ test('sessions started together scan once between them', async ($, on) => {
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 2)).toEqual(['⎇ 1', '↑ 1'])
+  expect(await texts(ui, 2)).toEqual(['⋎ 1', '↑ 1'])
   expect(openCalls(host)).toBe(1)
 
   // The three sessions' timers go on for a minute: one more scan, not three.
@@ -1455,7 +1462,7 @@ test("another session's scan shows at the next poll, not a minute later", async 
   expect(await ui.findAll({ type: 'Client' })).toEqual([])
   held['scan-result'] = SHARED
   await clock.advance(5_000)
-  expect(await texts(ui, 1)).toEqual(['⎇ 2'])
+  expect(await texts(ui, 1)).toEqual(['⋎ 2'])
   expect(host.ghCalls).toEqual([])
   await ui.unmount()
 })
@@ -1467,7 +1474,7 @@ test('a scan that breaks keeps its question mark until the next scan', async ($,
   await clock.advance(10_000)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 1)).toEqual(['⎇ ?'])
+  expect(await texts(ui, 1)).toEqual(['⋎ ?'])
   await ui.unmount()
 })
 
@@ -1487,7 +1494,7 @@ test('a session beaten to the scan by another leaves it alone', async ($, on) =>
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 1)).toEqual(['⎇ 2'])
+  expect(await texts(ui, 1)).toEqual(['⋎ 2'])
   expect(host.ghCalls).toEqual([])
   await ui.unmount()
 })
@@ -1530,7 +1537,7 @@ test('another code folder is scanned, and names its sessions', { options: { code
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await texts(ui, 1)
   await ui.pointer({ type: 'move', x: 1, y: 0 })
-  expect(await texts(ui, 3)).toEqual(['At work', 'repoA · Moved', '● 1'])
+  expect(await texts(ui, 3)).toEqual(['At work', 'repoA Moved', '● 1'])
   await ui.unmount()
 })
 
@@ -1543,7 +1550,7 @@ test('a poll that finds nothing new does not draw the pill again', async ($, on)
   const rows = [{ state: 'unread' }]
   const clock = await start($, on, rows, newHost())
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 3)).toEqual(['● 1', '⎇ 1', '↑ 1'])
+  expect(await texts(ui, 3)).toEqual(['● 1', '⋎ 1', '↑ 1'])
 
   // Each draw is one more the app wants answered within 2 s, however busy the machine is.
   draws = 0
@@ -1555,7 +1562,7 @@ test('a poll that finds nothing new does not draw the pill again', async ($, on)
   rows.push({ state: 'unread' })
   await clock.advance(5_000)
   await tick()
-  expect(await shown(ui)).toEqual(['● 2', '⎇ 1', '↑ 1'])
+  expect(await shown(ui)).toEqual(['● 2', '⋎ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -1595,20 +1602,20 @@ for (const surface of ['desktop', 'terminal'] as const) {
     }
 
     const first = await alive(ui)
-    expect(first?.texts).toEqual(['⎇ 900'])
+    expect(first?.texts).toEqual(['⋎ 900'])
     await fail(first!.key)
     await clock.advance(4_999)
     expect(await alive(ui)).toBe(null)
     await clock.advance(1)
     const second = await alive(ui)
-    expect(second?.texts).toEqual(['⎇ 900'])
+    expect(second?.texts).toEqual(['⋎ 900'])
 
     // A pill that fails every time is not drawn again in a loop: the wait doubles.
     await fail(second!.key)
     await clock.advance(9_999)
     expect(await alive(ui)).toBe(null)
     await clock.advance(1)
-    expect((await alive(ui))?.texts).toEqual(['⎇ 900'])
+    expect((await alive(ui))?.texts).toEqual(['⋎ 900'])
     await ui.unmount()
   })
 }
@@ -1622,7 +1629,7 @@ test('one stall that fails the pill in two windows counts as one failure', async
   const keys: string[] = []
   for (const ui of windows) {
     const pill = await alive(ui)
-    expect(pill?.texts).toEqual(['⎇ 900'])
+    expect(pill?.texts).toEqual(['⋎ 900'])
     keys.push(pill!.key)
   }
   expect(keys[0]).toBe(keys[1])
@@ -1630,7 +1637,7 @@ test('one stall that fails the pill in two windows counts as one failure', async
   // The second failure waits 10 s, not the 20 s of a third.
   await windows[0]!.pointer({ type: 'move', x: 0, y: 0 })
   await clock.advance(10_000)
-  expect((await alive(windows[0]!))?.texts).toEqual(['⎇ 900'])
+  expect((await alive(windows[0]!))?.texts).toEqual(['⋎ 900'])
   for (const ui of windows) await ui.unmount()
 })
 
@@ -1650,20 +1657,20 @@ const SPOKEN = [
 
 const WORDS = {
   en: {
-    waiting: ['Waiting for an answer', 'repoA · untitled'],
+    waiting: ['Waiting for an answer', 'repoA untitled'],
     unread: ['Finished, not read yet', 'Done'],
-    working: ['At work', 'repoA · Busy'],
-    branches: ['Branches with no PR, not on the default branch', 'repoB/wip · no session'],
+    working: ['At work', 'repoA Busy'],
+    branches: ['Branches with no PR, not on the default branch', 'repoB wip · no session'],
     prs: ['Open PRs, not merged yet', 'repoA #12 Open work · no session'],
-    failed: 'repoA · scan failed',
+    failed: 'repoA scan failed',
   },
   fr: {
-    waiting: ['En attente de réponse', 'repoA · sans titre'],
+    waiting: ['En attente de réponse', 'repoA sans titre'],
     unread: ['Terminées, pas encore lues', 'Done'],
-    working: ['En cours', 'repoA · Busy'],
-    branches: ['Branches sans PR, pas sur la branche par défaut', 'repoB/wip · aucune session'],
+    working: ['En cours', 'repoA Busy'],
+    branches: ['Branches sans PR, pas sur la branche par défaut', 'repoB wip · aucune session'],
     prs: ['PR ouvertes, pas encore mergées', 'repoA #12 Open work · aucune session'],
-    failed: 'repoA · scan impossible',
+    failed: 'repoA scan impossible',
   },
 }
 
@@ -1676,7 +1683,7 @@ for (const language of ['en', 'fr'] as const) {
     await start($, on, SPOKEN, newHost())
 
     const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-    const pill = ['● 1', '● 1', '● 1', '⎇ 1', '↑ 1']
+    const pill = ['● 1', '● 1', '● 1', '⋎ 1', '↑ 1']
     expect(await listOf(ui, pill, 0, 1)).toEqual(words.waiting)
     expect(await listOf(ui, pill, 1, 1)).toEqual(words.unread)
     expect(await listOf(ui, pill, 2, 1)).toEqual(words.working)
@@ -1689,7 +1696,7 @@ for (const language of ['en', 'fr'] as const) {
     await start($, on, [], newHost({ ghFailsIn: 'A' }))
 
     const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-    expect(await listOf(ui, ['⎇ 1'], 0, 2)).toEqual([...words.branches, words.failed])
+    expect(await listOf(ui, ['⋎ 1'], 0, 2)).toEqual([...words.branches, words.failed])
     await ui.unmount()
   })
 }
@@ -1709,7 +1716,7 @@ test('each counter can be turned off by itself', { options: { showWaiting: false
   await start($, on, SESSIONS, newHost())
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['● 2', '⎇ 1'])).toEqual(['● 2', '⎇ 1'])
+  expect(await settled(ui, ['● 2', '⋎ 1'])).toEqual(['● 2', '⋎ 1'])
   await ui.unmount()
 })
 
@@ -1768,7 +1775,7 @@ test('with the PR counter off, the account is not asked for', { options: { showP
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1'])).toEqual(['⎇ 1'])
+  expect(await settled(ui, ['⋎ 1'])).toEqual(['⋎ 1'])
   // The branch counter still needs the open and merged PRs of each repository.
   expect([...host.ghCalls].sort()).toEqual(['A:merged', 'A:open', 'B:merged', 'B:open'])
   await ui.unmount()
@@ -1779,7 +1786,7 @@ test('with the PR counter off, an account gh cannot name breaks nothing', { opti
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1'])).toEqual(['⎇ 1'])
+  expect(await settled(ui, ['⋎ 1'])).toEqual(['⋎ 1'])
   await ui.unmount()
 })
 
@@ -1803,7 +1810,7 @@ test('with the branch counter off, a failed scan is marked on the PR counter', {
   await texts(ui, 1)
   const marks = await counters(ui)
   // Dim like every mark, so that it is not read as a count.
-  expect(marks.map(c => [c.text, c.color, c.dimColor])).toEqual([['↑ ?', '#3fb950', true]])
+  expect(marks.map(c => [c.text, c.color, c.dimColor])).toEqual([['↑ ?', 'success', true]])
   await ui.unmount()
 })
 
@@ -1811,7 +1818,7 @@ test('with the branch counter off, a repository whose scan failed is named under
   await start($, on, [], newHost({ ghFailsIn: 'B' }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['↑ 1'], 0, 2)).toEqual([...WORDS.en.prs, 'repoB · scan failed'])
+  expect(await listOf(ui, ['↑ 1'], 0, 2)).toEqual([...WORDS.en.prs, 'repoB scan failed'])
   await ui.unmount()
 })
 
@@ -1819,7 +1826,7 @@ test('with the branch counter off, the PR counter is drawn at zero for a reposit
   await start($, on, [], newHost({ ghFailsIn: 'A' }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['↑ 0'], 0, 1)).toEqual(['Open PRs, not merged yet', 'repoA · scan failed'])
+  expect(await listOf(ui, ['↑ 0'], 0, 1)).toEqual(['Open PRs, not merged yet', 'repoA scan failed'])
   await ui.unmount()
 })
 
@@ -1827,8 +1834,8 @@ test('with both counters on, a repository whose scan failed is named under the b
   await start($, on, [], newHost({ ghFailsIn: 'B' }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  const pill = ['⎇ 0', '↑ 1']
-  expect(await listOf(ui, pill, 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB · scan failed'])
+  const pill = ['⋎ 0', '↑ 1']
+  expect(await listOf(ui, pill, 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB scan failed'])
   expect(await listOf(ui, pill, 1, 1)).toEqual(WORDS.en.prs)
   await ui.unmount()
 })
@@ -1838,11 +1845,11 @@ test('each counter is drawn in its own color, the usual ones when nothing is set
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   expect(await colored(ui, 5)).toEqual([
-    ['● 3', '#e5b400'],
-    ['● 2', '#3b82f6'],
-    ['● 4', '#9ca3af'],
-    ['⎇ 1', '#a371f7'],
-    ['↑ 1', '#3fb950'],
+    ['● 3', 'warning'],
+    ['● 2', 'suggestion'],
+    ['● 4', 'text'],
+    ['⋎ 1', 'merged'],
+    ['↑ 1', 'success'],
   ])
   await ui.unmount()
 })
@@ -1918,8 +1925,10 @@ test("the hover list follows the person's theme when nothing is set", async ($, 
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await listOf(ui, ['● 2', '● 1', '● 1'], 0, 2)
-  // The whole list is one box on the background: its title, then its lines.
-  expect(await drawnOn(ui, 'inverseText')).toEqual(['Waiting for an answerrepoA · Ask firstAsk second'])
+  // The veil that lifts the list is see-through: it lies on a ground that is not.
+  const whole = ['Waiting for an answer repoA Ask first Ask second']
+  expect(await drawnOn(ui, 'inverseText')).toEqual(whole)
+  expect(await drawnOn(ui, '#80808033')).toEqual(whole)
   await ui.unmount()
 })
 
@@ -1928,13 +1937,13 @@ test('the hover list is drawn on the colors set for it', { options: { listBackgr
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await listOf(ui, ['● 2', '● 1', '● 1'], 0, 2)
-  expect(await drawnOn(ui, '#ffffff')).toEqual(['Waiting for an answerrepoA · Ask firstAsk second'])
-  expect(await drawnOn(ui, 'inverseText')).toEqual([])
+  expect(await drawnOn(ui, '#ffffff')).toEqual(['Waiting for an answer repoA Ask first Ask second'])
+  expect(await drawnOn(ui, '#80808033')).toEqual([])
   // Row 2 is the list's second line.
   await ui.pointer({ type: 'move', x: 1, y: 2 })
   for (let i = 0; i < 5; i++) await tick()
   expect(await drawnOn(ui, '#dddddd')).toEqual(['Ask second'])
-  expect(await drawnOn(ui, 'promptBorder')).toEqual([])
+  expect(await drawnOn(ui, '#80808044')).toEqual([])
   await ui.unmount()
 })
 
@@ -1957,7 +1966,7 @@ test("every open PR is counted when set so, and the account is not asked for", {
   await start($, on, LINKED, host)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 1', '↑ 4'], 1, 4)).toEqual([
+  expect(await listOf(ui, ['⋎ 1', '↑ 4'], 1, 4)).toEqual([
     'Open PRs, not merged yet',
     'repoA #12 · Work on open',
     'repoA #13 Bump · no session',
@@ -1972,7 +1981,7 @@ test('every open PR is counted when set so, even when gh cannot name its account
   await start($, on, [], newHost({ whoFails: true }))
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1', '↑ 4'])).toEqual(['⎇ 1', '↑ 4'])
+  expect(await settled(ui, ['⋎ 1', '↑ 4'])).toEqual(['⋎ 1', '↑ 4'])
   await ui.unmount()
 })
 
@@ -1981,7 +1990,7 @@ test("a bot's open PR is left out when set so", { options: { prScope: 'not-bots'
   await start($, on, [], host)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 1', '↑ 3'], 1, 3)).toEqual([
+  expect(await listOf(ui, ['⋎ 1', '↑ 3'], 1, 3)).toEqual([
     'Open PRs, not merged yet',
     'repoA #12 Open work · no session',
     'repoA #14 Their work · no session',
@@ -2007,7 +2016,7 @@ test('a branch with no commit of mine is counted when every branch is', { option
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 1', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB/wip · no session'])
+  expect(await listOf(ui, ['⋎ 1', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB wip · no session'])
   // Whose commits they are is not asked for at all.
   expect(host.gitCalls.filter(call => /:(log|config)$/.test(call))).toEqual([])
   await ui.unmount()
@@ -2018,7 +2027,7 @@ test('a branch whose commits carry another address of mine is counted', { option
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1', '↑ 1'])).toEqual(['⎇ 1', '↑ 1'])
+  expect(await settled(ui, ['⋎ 1', '↑ 1'])).toEqual(['⋎ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -2045,10 +2054,10 @@ test('every code folder is scanned, and a session is tied to the repository of i
   expect([...host.ranIn]).toEqual(['D:/src/repoA', 'D:/src/repoB', 'E:/work/repoA', 'E:/work/repoB'])
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 2', '↑ 2'], 0, 2)).toEqual([
+  expect(await listOf(ui, ['⋎ 2', '↑ 2'], 0, 2)).toEqual([
     'Branches with no PR, not on the default branch',
-    'repoB/wip · no session',
-    'repoB/wip · Wip at work',
+    'repoB wip · no session',
+    'repoB wip · Wip at work',
   ])
   await ui.unmount()
 })
@@ -2067,7 +2076,7 @@ test('a code folder inside another does not count its repositories twice', { opt
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1', '↑ 1'])).toEqual(['⎇ 1', '↑ 1'])
+  expect(await settled(ui, ['⋎ 1', '↑ 1'])).toEqual(['⋎ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -2139,13 +2148,13 @@ test('repositories are found as deep as set, and named by their path under the c
   expect([...host.ranIn].sort()).toEqual(['D:/src/.dotfiles', 'D:/src/org/repoA', 'D:/src/org/repoB', 'D:/src/solo'])
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  const pill = ['● 1', '⎇ 3', '↑ 1']
-  expect(await listOf(ui, pill, 0, 1)).toEqual(['At work', 'org/repoA · Deep work'])
+  const pill = ['● 1', '⋎ 3', '↑ 1']
+  expect(await listOf(ui, pill, 0, 1)).toEqual(['At work', 'org/repoA Deep work'])
   expect(await listOf(ui, pill, 1, 3)).toEqual([
     'Branches with no PR, not on the default branch',
-    'org/repoB/wip · Deep wip',
-    'solo/wip · no session',
-    '.dotfiles/wip · no session',
+    'org/repoB wip · Deep wip',
+    'solo wip · no session',
+    '.dotfiles wip · no session',
   ])
   expect(await listOf(ui, pill, 2, 1)).toEqual(['Open PRs, not merged yet', 'org/repoA #12 Open work · no session'])
   await ui.unmount()
@@ -2175,7 +2184,7 @@ test(
     await clock.settle()
 
     const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-    expect(await listOf(ui, ['● 1'], 0, 1)).toEqual(['At work', 'org/repoA · Deep work'])
+    expect(await listOf(ui, ['● 1'], 0, 1)).toEqual(['At work', 'org/repoA Deep work'])
     expect(host.gitCalls).toEqual([])
     expect(host.ghCalls).toEqual([])
     await ui.unmount()
@@ -2190,10 +2199,10 @@ test('a folder under the code folder that cannot be read holds nothing, and brea
   expect([...host.ranIn].sort()).toEqual(['D:/src/.dotfiles', 'D:/src/solo'])
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 2'], 0, 2)).toEqual([
+  expect(await listOf(ui, ['⋎ 2'], 0, 2)).toEqual([
     'Branches with no PR, not on the default branch',
-    'solo/wip · no session',
-    '.dotfiles/wip · no session',
+    'solo wip · no session',
+    '.dotfiles wip · no session',
   ])
   await ui.unmount()
 })
@@ -2204,11 +2213,11 @@ test('a code folder that cannot be read is named, the others still count', { opt
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 2'], 0, 3)).toEqual([
+  expect(await listOf(ui, ['⋎ 2'], 0, 3)).toEqual([
     'Branches with no PR, not on the default branch',
-    'solo/wip · no session',
-    '.dotfiles/wip · no session',
-    'E:/gone · scan failed',
+    'solo wip · no session',
+    '.dotfiles wip · no session',
+    'E:/gone scan failed',
   ])
   await ui.unmount()
 })
@@ -2362,7 +2371,7 @@ test('a recent scan made with other settings is made again at once', { options: 
   await start($, on, [], host)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1', '↑ 4'])).toEqual(['⎇ 1', '↑ 4'])
+  expect(await settled(ui, ['⋎ 1', '↑ 4'])).toEqual(['⋎ 1', '↑ 4'])
   await ui.unmount()
 })
 
@@ -2514,10 +2523,10 @@ for (const system of ['mac', 'linux'] as const) {
     expect([...host.ranIn]).toEqual([`${home}/code/repoA`, `${home}/code/repoB`])
 
     const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-    expect(await listOf(ui, ['⎇ 1', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB/wip · Elsewhere'])
+    expect(await listOf(ui, ['⋎ 1', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB wip · Elsewhere'])
     // The purple counter is tied to one session: a click on it opens that session.
     await ui.pointer({ type: 'leave', x: 0, y: 0 })
-    await settled(ui, ['⎇ 1', '↑ 1'])
+    await settled(ui, ['⋎ 1', '↑ 1'])
     await ui.pointer({ type: 'down', x: 1, y: 0, button: 'left' })
     await until(() => host.opened.length > 0)
     expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_p1'])
@@ -2549,7 +2558,7 @@ test('more open PRs than gh lists unasked are all counted', async ($, on) => {
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1', '↑ 41'])).toEqual(['⎇ 1', '↑ 41'])
+  expect(await settled(ui, ['⋎ 1', '↑ 41'])).toEqual(['⋎ 1', '↑ 41'])
   await ui.unmount()
 })
 
@@ -2559,7 +2568,7 @@ test('a branch merged long ago is not counted, however many PRs were merged sinc
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1', '↑ 1'])).toEqual(['⎇ 1', '↑ 1'])
+  expect(await settled(ui, ['⋎ 1', '↑ 1'])).toEqual(['⋎ 1', '↑ 1'])
   await ui.unmount()
 })
 
@@ -2568,7 +2577,7 @@ test('a repository whose branches cannot be read is named as one whose scan fail
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['⎇ 0', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB · scan failed'])
+  expect(await listOf(ui, ['⋎ 0', '↑ 1'], 0, 1)).toEqual(['Branches with no PR, not on the default branch', 'repoB scan failed'])
   await ui.unmount()
 })
 
@@ -2579,7 +2588,7 @@ test('without gh on the machine, the scan shows its question mark, and keeps it 
   await clock.advance(10_000)
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await texts(ui, 1)).toEqual(['⎇ ?'])
+  expect(await texts(ui, 1)).toEqual(['⋎ ?'])
   await ui.unmount()
 })
 
@@ -2611,54 +2620,284 @@ test("with the PR counter off, no PR is drawn, whoever's are counted", { options
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await settled(ui, ['⎇ 1'])).toEqual(['⎇ 1'])
+  expect(await settled(ui, ['⋎ 1'])).toEqual(['⋎ 1'])
   await ui.unmount()
 })
 
-/** The texts the pill draws, each with whether it is drawn dim. */
-async function dimOf(ui: Ui): Promise<Record<string, unknown>> {
-  return Object.fromEntries((await ui.findAll(Q)).map(t => [plain(t.text), t.props.dimColor]))
+/** The words of the open list that are drawn grey. */
+async function greyWords(ui: Ui): Promise<string[]> {
+  const nested = (of: unknown): string[] => {
+    if (typeof of !== 'object' || of === null) return []
+    const el = of as Drawn
+    if (el.type === 'Text' && el.props.color === 'inactive') return [wordsOf(el)]
+    return (el.children ?? []).flatMap(nested)
+  }
+  return (await listRows(ui)).flatMap(nested)
 }
 
-test('a line that opens nothing is drawn dim', async ($, on) => {
+test('of a line that opens nothing, only what says so is grey', async ($, on) => {
   const clock = await start($, on, [], newHost({ ghFailsIn: 'A' }))
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  await listOf(ui, ['⎇ 1'], 0, 2)
-  const dim = await dimOf(ui)
-  expect(dim['repoB/wip · no session']).toBe(true)
-  expect(dim['repoA · scan failed']).toBe(true)
-  await ui.unmount()
-})
-
-test('a line that opens nothing is not dim while it is lit', async ($, on) => {
-  const clock = await start($, on, [], newHost({ ghFailsIn: 'A' }))
-  await clock.settle()
-
-  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  await listOf(ui, ['⎇ 1'], 0, 2)
+  await listOf(ui, ['⋎ 1'], 0, 2)
+  expect(await greyWords(ui)).toEqual([' · no session', 'scan failed'])
+  // Under the pointer nothing is: the line's own ground is lighter.
   await ui.pointer({ type: 'move', x: 1, y: 1 })
-  for (let i = 0; i < 5; i++) await tick()
-  const lit = (await listTexts(ui)).map(t => t.props.dimColor)
-  // The title, the line under the pointer, the other line.
-  expect(lit).toEqual([true, false, true])
+  expect(await lit(ui)).toEqual(['repoB wip · no session'])
+  expect(await greyWords(ui)).toEqual(['scan failed'])
   await ui.unmount()
 })
 
-test('a line that opens a session is not drawn dim, beside one that opens nothing', { options: { prScope: 'all' } }, async ($, on) => {
+test('nothing is grey in a line that opens a session, beside one that opens nothing', { options: { prScope: 'all' } }, async ($, on) => {
   const clock = await start($, on, LINKED, newHost())
   await clock.settle()
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  const pill = ['⎇ 1', '↑ 4']
+  const pill = ['⋎ 1', '↑ 4']
   await listOf(ui, pill, 0, 1)
-  expect((await dimOf(ui))['repoB/wip · Wip worktree']).toBe(false)
-  await listOf(ui, pill, 1, 4)
-  const dim = await dimOf(ui)
-  expect(dim['repoA #12 · Work on open']).toBe(false)
-  expect(dim['repoA #13 Bump · no session']).toBe(true)
+  expect(await greyWords(ui)).toEqual([])
+  const lines = await listOf(ui, pill, 1, 4)
+  expect(lines[1]).toBe('repoA #12 · Work on open')
+  expect(await greyWords(ui)).toEqual([' · no session', ' · no session', ' · no session'])
   await ui.unmount()
+})
+
+test('the title, the counters and the repositories are drawn bold, the lines are not', async ($, on) => {
+  await start($, on, DOTTED, newHost({ quiet: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await listOf(ui, ['● 2', '● 1', '● 1'], 0, 2)
+  const weights = (await listRows(ui)).flatMap(textsIn).map(t => [wordsOf(t), t.props.weight, t.props.color])
+  expect(weights).toEqual([
+    ['Waiting for an answer', 'bold', 'text'],
+    ['repoA', 'bold', expect.any(String)],
+    ['Ask first', undefined, 'text'],
+    ['Ask second', undefined, 'text'],
+  ])
+  const drawnCounters = (await ui.findAll({ type: 'Box', in: 'pill' })).filter(b => b.key?.startsWith('counter-'))
+  expect(new Set(drawnCounters.flatMap(textsIn).map(t => t.props.weight))).toEqual(new Set(['bold']))
+  await ui.unmount()
+})
+
+// ---------------------------------------------------------------------------------------
+// How the list tells the repositories apart.
+
+const GROUPS = { options: { listLayout: 'groups' } } as const
+
+/** The open list's texts that name a repository, each with its color. */
+const repoTexts = async (ui: Ui) =>
+  (await listRows(ui))
+    .filter(b => b.key !== 'title-0')
+    .flatMap(textsIn)
+    .filter(t => t.props.weight === 'bold')
+    .map(t => [wordsOf(t), t.props.color] as const)
+
+/** Sessions that wait, of two repositories in turn and of none. */
+const MIXED = [
+  ['m1', 'One', `${ROOT}\\repoA`],
+  ['m2', 'Two', `${ROOT}\\longer-repo`],
+  ['m3', 'Three', 'C:\\elsewhere'],
+  ['m4', 'Four', `${ROOT}\\repoA`],
+].map(([id, title, cwd]) => ({ sessionId: id, title, cwd, state: 'needs_input', link: `claude://claude.ai/epitaxy/${id}` }))
+
+test('the repositories stand in a column as wide as the longest, each in its own color', async ($, on) => {
+  const host = newHost({ quiet: true })
+  await start($, on, MIXED, host)
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['● 4'], 0, 4)).toEqual(['Waiting for an answer', 'repoA One', 'longer-repo Two', 'Three', 'repoA Four'])
+  const repos = await repoTexts(ui)
+  expect(repos.map(([name]) => name)).toEqual(['repoA', 'longer-repo', 'repoA'])
+  expect(repos[0]?.[1]).toBe(repos[2]?.[1])
+  expect(repos[0]?.[1]).not.toBe(repos[1]?.[1])
+  // Every line leaves the column its eleven cells and two blank ones, the one with no repository too.
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  expect(boxes.filter(b => b.key === 'repo').map(b => [b.text, b.props.width, b.props.paddingRight, b.props.flexShrink])).toEqual(
+    ['repoA', 'longer-repo', '', 'repoA'].map(name => [name, 13, 1, 0]),
+  )
+  // Its text has the rest of the list: 21 cells for the title, 13 of them gone, and the blank
+  // cell at the right edge.
+  expect(boxes.filter(b => b.key === 'text').map(b => [b.props.width, b.props.flexShrink])).toEqual(Array(4).fill([9, 0]))
+  await ui.unmount()
+})
+
+test('with no repository in a list, its lines start at its edge', async ($, on) => {
+  const ui = await long($, on)
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  expect(boxes.filter(b => b.key === 'repo')).toEqual([])
+  expect(boxes.find(b => b.key === 'text')?.props.width).toBe(22)
+  await ui.unmount()
+})
+
+test('a list is 70 cells wide at most, and a repository takes 24 of them at most', async ($, on) => {
+  const repo = 'r'.repeat(40)
+  const cwd = `${ROOT}\\${repo}`
+  await start($, on, [{ sessionId: 'x', title: 'T'.repeat(90), cwd, state: 'needs_input' }], newHost({ quiet: true }))
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await listOf(ui, ['● 1'], 0, 1)
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  expect(boxes.find(b => b.key === 'list')?.props.width).toBe(70 + 2)
+  expect(boxes.find(b => b.key === 'repo')?.props.width).toBe(24 + 2)
+  expect(boxes.find(b => b.key === 'text')?.props.width).toBe(70 - 26 + 1)
+  await ui.unmount()
+})
+
+// The app cuts a text that fills its box to the cell (seen on 2027-01-01: a line of 50 cells
+// in a box of 50 lost its last three).
+test('no text fills its box: a cell is left over in each', { options: { prScope: 'all' } }, async ($, on) => {
+  await start($, on, [...MIXED, ...LINKED], newHost())
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 3)
+  const pill = (await shown(ui)).slice()
+  await listOf(ui, pill, pill.length - 1, 4)
+  const rows = (await listRows(ui)).filter(b => b.key?.startsWith('line-'))
+  const room = rows.flatMap(row => (row as unknown as Drawn).children as Drawn[]).filter(b => b.type === 'Box')
+    .map(b => Number(b.props.width) - Number(b.props.paddingRight ?? 0) - [...wordsOf(b)].length)
+  expect(room.length).toBe(8)
+  expect(Math.min(...room)).toBe(1)
+  // The title and the headings have theirs in the list's right edge.
+  for (const row of await listRows(ui)) expect([row.key, row.props.paddingRight, row.props.paddingX]).toEqual([row.key, undefined, undefined])
+  await ui.unmount()
+})
+
+test('in groups, each repository heads its own lines, and those of none come first', GROUPS, async ($, on) => {
+  await start($, on, MIXED, newHost({ quiet: true }))
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['● 4'], 0, 6)).toEqual([
+    'Waiting for an answer', 'Three', 'repoA 2', 'One', 'Four', 'longer-repo 1', 'Two',
+  ])
+  const [first, second] = await repoTexts(ui)
+  expect([first?.[0], second?.[0]]).toEqual(['repoA 2', 'longer-repo 1'])
+  // A stripe down the left edge keeps the color of the group once its heading is scrolled away.
+  const rows = await listRows(ui)
+  const stripes = rows.map(row =>
+    (row as unknown as Drawn).children.map(c => (c as Drawn).props).filter(props => props?.position === 'absolute'),
+  )
+  const stripe = (color: unknown) => [{ position: 'absolute', top: 0, left: 0, width: 0.5, height: 1, backgroundColor: color }]
+  const [a, b] = [stripe(first?.[1]), stripe(second?.[1])]
+  expect(stripes).toEqual([[], [], a, a, a, b, b])
+  expect(first?.[1]).not.toBe(second?.[1])
+  // A line is set in under its heading.
+  expect(rows.map(row => row.props.paddingLeft)).toEqual([1, 3, 1, 3, 3, 1, 3])
+  await ui.unmount()
+})
+
+test('in groups, a heading is neither lit nor opened, and the lines under it are', GROUPS, async ($, on) => {
+  const host = newHost({ quiet: true })
+  await start($, on, MIXED, host)
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const list = await listOf(ui, ['● 4'], 0, 6)
+  for (const [y, text, id] of [[2, null, null], [1, 'Three', 'm3'], [4, 'Four', 'm4'], [5, null, null], [6, 'Two', 'm2']] as const) {
+    await ui.pointer({ type: 'move', x: 4, y })
+    expect(await lit(ui)).toEqual(text === null ? [] : [text])
+    const before = host.opened.length
+    await ui.pointer({ type: 'down', x: 4, y, ...LEFT })
+    if (id !== null) await until(() => host.opened.length > before)
+    else for (let i = 0; i < 5; i++) await tick()
+    expect(host.opened.slice(before)).toEqual(id === null ? [] : [`claude://claude.ai/epitaxy/${id}`])
+    expect((await shown(ui)).slice(0, -1)).toEqual(list)
+  }
+  await ui.unmount()
+})
+
+test('in groups, a list with no repository has no heading, and its lines are not set in', GROUPS, async ($, on) => {
+  const ui = await long($, on)
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  const rows = await listRows(ui)
+  expect(rows.find(b => b.key === 'line-0')?.props.paddingLeft).toBe(1)
+  await ui.unmount()
+})
+
+test('in groups, a heading takes a row of a list that is cut, and scrolls with it', GROUPS, async ($, on) => {
+  const rows = MANY.map((row, i) => ({ ...row, cwd: `${ROOT}\\${i < 12 ? 'repoA' : 'repoB'}` }))
+  const host = newHost({ quiet: true })
+  await start($, on, rows, host)
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  // Thirty lines and two headings, ten at a time.
+  expect(await listOf(ui, ['● 30'], 0, 12)).toEqual(['Waiting for an answer', '▲', 'repoA 12', ...asks(0, 9), '▼ 22'])
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  expect((await shown(ui)).slice(1, -1)).toEqual(['▲ 10', ...asks(9, 12), 'repoB 18', ...asks(12, 18), '▼ 12'])
+  await ui.pointer({ type: 'move', x: 3, y: 6 })
+  expect(await lit(ui)).toEqual(['Ask 12'])
+  await ui.pointer({ type: 'down', x: 3, y: 6, ...LEFT })
+  await until(() => host.opened.length > 0)
+  expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_m12'])
+  await ui.unmount()
+})
+
+test('in groups, a list is as wide as its widest line, set in, or its widest heading', () => {
+  const entry = (repo: string, name: string) => ({ repo, color: 'red', name, detail: '', sessionId: '' })
+  const width = (entries: ReturnType<typeof entry>[]) =>
+    listFor({
+      items: [{ key: 'k', color: '', text: '', isDim: false, title: 'T', entries }],
+      rows: 14, listBackground: '', listHighlight: '', listLayout: 'groups',
+    }, { hovered: 'k' })?.width
+  expect(width([entry('repo', 'a longer name')])).toBe(13 + 2 + 2)
+  expect(width([entry('a-long-repository', 'name')])).toBe(17 + 2 + 2)
+  expect(width([entry('', 'a longer name')])).toBe(13 + 2)
+})
+
+test('a repository has the same color in every list', async ($, on) => {
+  await start($, on, DOTTED, newHost())
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['● 2', '● 1', '● 1', '⋎ 1', '↑ 1']
+  const seen: Record<string, Set<unknown>> = {}
+  for (const n of [0, 1, 2, 3, 4]) {
+    await listOf(ui, pill, n, 1)
+    for (const [name, color] of await repoTexts(ui)) (seen[name] ??= new Set()).add(color)
+  }
+  expect(Object.keys(seen).sort()).toEqual(['repoA', 'repoB'])
+  expect([seen.repoA?.size, seen.repoB?.size]).toEqual([1, 1])
+  expect([...(seen.repoA ?? [])]).not.toEqual([...(seen.repoB ?? [])])
+  await ui.unmount()
+})
+
+test('no color serves twice while one is free, and none three times while one served once', () => {
+  const names = Array.from({ length: 2 * REPO_COLORS.length }, (_, i) => `repo-${i}`)
+  const uses = (count: number) => {
+    const colors = repoColors(names.slice(0, count))
+    return REPO_COLORS.map(color => [...colors.values()].filter(c => c === color).length)
+  }
+  expect(new Set(uses(REPO_COLORS.length))).toEqual(new Set([1]))
+  expect(new Set(uses(2 * REPO_COLORS.length))).toEqual(new Set([2]))
+  expect(Math.max(...uses(REPO_COLORS.length + 1))).toBe(2)
+  // Named twice, a repository takes one color; no repository takes none.
+  expect([...repoColors(['a', 'a', '']).keys()]).toEqual(['a'])
+})
+
+test('a color comes from the name, so that a new repository leaves most of the others theirs', () => {
+  const alone = ['repoA', 'repoB', 'backend', 'website', 'toolbox'].map(name => repoColors([name]).get(name))
+  expect(new Set(alone).size).toBeGreaterThan(2)
+  expect(repoColors(['toolbox', 'website']).get('toolbox')).toBe(alone[4])
+})
+
+/** The color of each repository in the lists of sessions at work in `names`, `scanned` being those the scan found. */
+const colorsIn = (names: string[], scanned: string[]) => {
+  const rows = names.map(name => ({ id: name, title: name, cwd: `D:/src/${name}`, branch: '', prNumber: 0, state: 'working', link: '' }))
+  const work = { ...WORK, repos: scanned.map(name => ({ name, path: `D:/src/${name}` })) }
+  const items = pillItems({ needsInput: 0, unread: 0, working: rows.length, rows, error: null }, work, USUAL, ['D:/src'])
+  return Object.fromEntries(items.flatMap(item => item.entries).map(entry => [entry.repo, entry.color]))
+}
+
+test('as many repositories as there are colors are each in their own, however many the scan found', () => {
+  // repoB has a branch in WORK. Seen in the app on 2027-01-01: two of three listed shared a color.
+  const listed = ['backend', 'website', 'Games', 'notes', 'mobile']
+  const scanned = [...listed, ...Array.from({ length: 20 }, (_, i) => `other-${i}`)]
+  const colors = colorsIn(listed, scanned)
+  expect(Object.keys(colors).sort()).toEqual([...listed, 'repoB'].sort())
+  expect(new Set(Object.values(colors)).size).toBe(REPO_COLORS.length)
+  // The order the sessions come in changes nothing.
+  expect(colorsIn([...listed].reverse(), scanned)).toEqual(colors)
+})
+
+test('a repository keeps its color from one version of the mod to the next', () => {
+  const alone = (name: string) => repoColors([name]).get(name)
+  expect(['repoA', 'repoB', 'backend', 'website', 'toolbox'].map(alone)).toEqual(['success', 'merged', 'cyan', 'warning', 'suggestion'])
+})
+
+test('names of one length do not all want the same color', () => {
+  const names = ['abcd', 'efgh', 'ijkl', 'mnop', 'qrst', 'uvwx']
+  expect(new Set(names.map(name => repoColors([name]).get(name))).size).toBeGreaterThan(2)
 })
 
 const USUAL = settingsFrom({})
@@ -2676,10 +2915,10 @@ const WORK: Branches = {
 }
 
 const drawn = (sessions: Counts | null, work: Branches | null, s = USUAL) =>
-  pillItems(sessions, work, s, ['D:/src']).map(item => [item.text, item.isDim, item.entries.map(entry => entry.label)])
+  pillItems(sessions, work, s, ['D:/src']).map(item => [item.text, item.isDim, item.entries.map(entry => `${entry.repo} ${textOf(entry)}`)])
 
 test('the scan is drawn before the sessions are known', () => {
-  expect(drawn(null, WORK)).toEqual([['⎇ 1', false, ['repoB/wip · no session']]])
+  expect(drawn(null, WORK)).toEqual([['⋎ 1', false, ['repoB wip · no session']]])
 })
 
 test('the scan is drawn beside a list of sessions that cannot be read', () => {
@@ -2687,7 +2926,7 @@ test('the scan is drawn beside a list of sessions that cannot be read', () => {
   const blind: Counts = { needsInput: 0, unread: 0, error: 'list_sessions failed' }
   expect(drawn(blind, WORK)).toEqual([
     ['● ?', true, []],
-    ['⎇ 1', false, ['repoB/wip · no session']],
+    ['⋎ 1', false, ['repoB wip · no session']],
   ])
 })
 
@@ -2698,7 +2937,7 @@ test('with the branch and PR counters off, a scan that failed draws no question 
 
 test('a count stored before branches were listed draws alone: no list, and no PR counter', () => {
   // Before 0.4.0 a scan held its count and names, neither split branches nor open PRs.
-  expect(drawn(null, { count: 2, names: ['repoA/x', 'repoA/y'], error: null })).toEqual([['⎇ 2', false, []]])
+  expect(drawn(null, { count: 2, names: ['repoA/x', 'repoA/y'], error: null })).toEqual([['⋎ 2', false, []]])
 })
 
 // ---------------------------------------------------------------------------------------
@@ -2836,8 +3075,8 @@ async function figure($: Dollar, clock: Clock, color: string) {
   return String(drawn.find(([, drawnIn]) => drawnIn === color)?.[0] ?? '')
 }
 
-const yellow = ($: Dollar, clock: Clock) => figure($, clock, '#e5b400')
-const blue = ($: Dollar, clock: Clock) => figure($, clock, '#3b82f6')
+const yellow = ($: Dollar, clock: Clock) => figure($, clock, 'warning')
+const blue = ($: Dollar, clock: Clock) => figure($, clock, 'suggestion')
 
 const held = (title: string, id: string) => ({ title, cwd: `${ROOT}\\repoB`, link: `claude://claude.ai/epitaxy/${id}` })
 
@@ -2867,7 +3106,7 @@ test('with the waiting counter off, a session that asked keeps its own dot', { o
   const rows = [{ sessionId: 'new', title: 'New', state: 'unread' }]
   await start($, on, rows, newHost({ quiet: true, store: { 'question:new': held('New', 'new') } }))
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await colored(ui, 1)).toEqual([['● 1', '#3b82f6']])
+  expect(await colored(ui, 1)).toEqual([['● 1', 'suggestion']])
   await ui.unmount()
 })
 
@@ -2884,7 +3123,7 @@ test('a question asked at the end of a turn is left for the other sessions, and 
   expect(await yellow($, clock)).toBe('● 2')
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['● 2'], 0, 2)).toEqual(['Waiting for an answer', 'X', 'repoA · Asks here'])
+  expect(await listOf(ui, ['● 2'], 0, 2)).toEqual(['Waiting for an answer', 'X', 'repoA Asks here'])
   await ui.pointer({ type: 'move', x: 1, y: 2 })
   await ui.pointer({ type: 'down', x: 1, y: 2, button: 'left' })
   await until(() => host.opened.length > 0)
@@ -3067,7 +3306,7 @@ test('a session that finishes in a pane beside the one I am in counts as finishe
   await finish($)
   expect(await blue($, clock)).toBe('● 1')
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
-  expect(await listOf(ui, ['● 1', '● 1'], 1, 1)).toEqual(['Finished, not read yet', 'repoA · Asks here'])
+  expect(await listOf(ui, ['● 1', '● 1'], 1, 1)).toEqual(['Finished, not read yet', 'repoA Asks here'])
   await ui.unmount()
 
   host.layout = HERE

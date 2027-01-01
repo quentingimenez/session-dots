@@ -2,10 +2,20 @@
 // the hooks module, the Client module that draws the pill, and the tests.
 
 import type { BranchRef, PrRef, RepoRef, SessionRef } from '../types'
+import type { ListLayout } from './settings'
 import type { Texts } from './texts'
 
-/** One line of a counter's hover list; `sessionId` '' when it opens nothing. */
-export type Entry = { label: string; sessionId: string }
+/** One line of a counter's hover list. */
+export type Entry = {
+  /** The repository it is about, '' for none, and the color that repository is drawn in. */
+  repo: string
+  color: string
+  /** What the line names, '' for a repository that could not be scanned, and what is said of it. */
+  name: string
+  detail: string
+  /** '' when the line opens nothing. */
+  sessionId: string
+}
 
 /** One counter of the pill; `entries` empty for a counter with no hover list. */
 export type PillItem = {
@@ -22,6 +32,7 @@ export type PillProps = {
   items: PillItem[]
   /** Rows there are for the pill and its list above the prompt. */
   rows: number
+  listLayout: ListLayout
   listBackground: string
   listHighlight: string
 }
@@ -46,15 +57,44 @@ export const GAP = 1
 export const LIST_PAD = 1
 /** Cells of the scroll bar, at the right of a list that is cut. */
 export const BAR = 2
-/** The longest label a hover list draws. */
-export const MAX_LABEL = 70
+/** The widest a hover list gets, its padding and its bar aside: what is longer is cut. */
+export const MAX_LINE = 70
+/** The widest the column of the repositories gets, and the blank cells after it. */
+export const MAX_REPO = 24
+export const REPO_GAP = 2
+/** Cells a line is set in under the heading of its repository. */
+export const INDENT = 2
 
 /** Cells a string takes, one per code point. */
 export const cells = (s: string) => [...s].length
 
-export function clip(s: string, max = MAX_LABEL) {
-  const chars = [...s]
-  return chars.length <= max ? s : `${chars.slice(0, max - 1).join('')}…`
+/** What a line says beside its repository. */
+export const textOf = (entry: Entry) => [entry.name, entry.detail].filter(part => part !== '').join(' · ')
+
+/**
+ * The colors that tell repositories apart: keys that follow the person's theme, and of those
+ * the ones the desktop app draws light enough to read on a list (4.5 and more, measured on
+ * its dark theme; its `…_FOR_SUBAGENTS_ONLY` and `bashBorder` go down to 3).
+ */
+export const REPO_COLORS = ['warning', 'cyan', 'error', 'success', 'merged', 'suggestion'] as const
+
+/**
+ * The color of each repository. It comes from the name, so that it seldom changes as others
+ * come and go; a color that served already is left for the next one that served less, so that
+ * two repositories share one only when there are more of them than colors.
+ */
+export function repoColors(names: readonly string[]): Map<string, string> {
+  const uses = REPO_COLORS.map(() => 0)
+  const colors = new Map<string, string>()
+  for (const name of names) {
+    if (name === '' || colors.has(name)) continue
+    let slot = [...name].reduce((sum, char) => (sum * 31 + (char.codePointAt(0) ?? 0)) % 65_521, 7) % uses.length
+    const least = Math.min(...uses)
+    while (uses[slot] !== least) slot = (slot + 1) % uses.length
+    uses[slot] = least + 1
+    colors.set(name, REPO_COLORS[slot] ?? '')
+  }
+  return colors
 }
 
 export function pillWidth(items: readonly PillItem[]) {
@@ -66,40 +106,69 @@ const clamp = (n: number, max: number) => Math.min(Math.max(n, 0), max)
 /** The scroll bar of a cut list, in rows from the first line: a thumb in a track of `size` rows. */
 export type Bar = { thumb: number; size: number }
 
+/** A row of the list: an entry, or the heading of the entries of one repository. */
+export type Line =
+  | { kind: 'entry'; entry: Entry }
+  | { kind: 'heading'; repo: string; color: string; count: number }
+
 export type List = {
   title: string
-  /** The entries in view. */
-  entries: Entry[]
+  /** The lines in view. */
+  lines: Line[]
   width: number
-  /** Entries scrolled away above and below. */
+  /** Cells before the text of an entry: the repositories' column, or what it is set in by. */
+  lead: number
+  /** Lines scrolled away above and below. */
   above: number
   below: number
-  /** The region's row of the first entry in view. */
+  /** The region's row of the first line in view. */
   first: number
   /** Null for a list that fits whole. */
   bar: Bar | null
 }
 
+/** What a heading reads. */
+export const headingOf = (line: { repo: string; count: number }) => `${line.repo} ${line.count}`
+
 /**
- * The hover list shown for `state`, or null: its title, then its entries. One with more
- * entries than `rows` holds is cut to a window between two arrow rows, with a bar.
+ * The entries under a heading for each repository, in the order the repositories come in.
+ * The entries of no repository have no heading: they come first, so as not to read as the
+ * last group's.
+ */
+function grouped(entries: readonly Entry[]): Line[] {
+  const groups = new Map<string, Entry[]>([['', []]])
+  for (const entry of entries) groups.set(entry.repo, [...(groups.get(entry.repo) ?? []), entry])
+  return [...groups].flatMap(([repo, own]) => {
+    const lines: Line[] = own.map(entry => ({ kind: 'entry', entry }))
+    return repo === '' ? lines : [{ kind: 'heading', repo, color: own[0]?.color ?? '', count: own.length }, ...lines]
+  })
+}
+
+/**
+ * The hover list shown for `state`, or null: its title, then its lines. One with more
+ * lines than `rows` holds is cut to a window between two arrow rows, with a bar.
  */
 export function listFor(props: PillProps, state: PillState): List | null {
   const item = props.items.find(it => it.key === state.hovered)
   if (!item || item.entries.length === 0) return null
-  const all = item.entries
-  const width = Math.max(cells(item.title), ...all.map(e => cells(e.label))) + 2 * LIST_PAD
+  const isGrouped = props.listLayout === 'groups'
+  const all: Line[] = isGrouped ? grouped(item.entries) : item.entries.map(entry => ({ kind: 'entry', entry }))
+  const repo = Math.min(MAX_REPO, Math.max(...item.entries.map(entry => cells(entry.repo))))
+  const lead = repo === 0 ? 0 : isGrouped ? INDENT : repo + REPO_GAP
+  const widths = all.map(line => (line.kind === 'entry' ? lead + cells(textOf(line.entry)) : cells(headingOf(line))))
+  const width = Math.min(MAX_LINE, Math.max(cells(item.title), ...widths)) + 2 * LIST_PAD
   // The title and the pill take a row each.
   const room = Math.floor(props.rows) - 2
-  if (all.length <= room) return { title: item.title, entries: all, width, above: 0, below: 0, first: 1, bar: null }
+  if (all.length <= room) return { title: item.title, lines: all, width, lead, above: 0, below: 0, first: 1, bar: null }
   const size = Math.max(1, room - 2)
   const last = all.length - size
   const above = clamp(state.top ?? 0, last)
   const thumb = Math.max(1, Math.round((size * size) / all.length))
   return {
     title: item.title,
-    entries: all.slice(above, above + size),
+    lines: all.slice(above, above + size),
     width: width + BAR,
+    lead,
     above,
     below: last - above,
     first: 2,
@@ -118,7 +187,7 @@ export type Layout = {
 export function layout(props: PillProps, state: PillState): Layout {
   const list = listFor(props, state)
   const width = Math.max(pillWidth(props.items), list?.width ?? 0)
-  return { width, pillY: list ? list.first + list.entries.length + (list.bar ? 1 : 0) : 0, list }
+  return { width, pillY: list ? list.first + list.lines.length + (list.bar ? 1 : 0) : 0, list }
 }
 
 export type Hit =
@@ -128,6 +197,7 @@ export type Hit =
   | { kind: 'arrow'; top: number }
   /** The bar: how far down from the top of its thumb the row starts, and the thumb's rows. */
   | { kind: 'bar'; at: number; size: number }
+  /** Where there is nothing to light or open: a heading, or the blank between two counters. */
   | { kind: 'blank' }
   | null
 
@@ -136,12 +206,12 @@ export function hit(props: PillProps, state: PillState, x: number, y: number): H
   const { width, pillY, list } = layout(props, state)
   if (list && y >= 1 && y < pillY) {
     if (x < width - list.width || x >= width) return null
-    const { above, below, bar, entries, first } = list
-    if (y < first) return { kind: 'arrow', top: Math.max(0, above - entries.length) }
-    const entry = entries[y - first]
-    if (!entry) return { kind: 'arrow', top: above + Math.min(below, entries.length) }
+    const { above, below, bar, lines, first } = list
+    if (y < first) return { kind: 'arrow', top: Math.max(0, above - lines.length) }
+    const line = lines[y - first]
+    if (!line) return { kind: 'arrow', top: above + Math.min(below, lines.length) }
     if (bar && x >= width - BAR) return { kind: 'bar', at: y - first - bar.thumb, size: bar.size }
-    return { kind: 'entry', entry }
+    return line.kind === 'entry' ? line : { kind: 'blank' }
   }
   if (y !== pillY) return null
   let left = width - pillWidth(props.items)
@@ -199,7 +269,7 @@ export function dragged(props: PillProps, state: PillState, row: number): PillSt
   const list = listFor(props, state)
   // The list got short enough to fit, or went, while its bar was held.
   if (!list?.bar) return { ...state, grab: null }
-  const travel = list.entries.length - list.bar.size
+  const travel = list.lines.length - list.bar.size
   const thumb = clamp(row - list.first - (state.grab ?? 0), travel)
   const top = travel > 0 ? Math.round((thumb / travel) * (list.above + list.below)) : 0
   return { ...state, top, row: null }
@@ -272,10 +342,10 @@ export function branchEntries(
   texts: Texts,
 ): Entry[] {
   return branches.flatMap(b => {
-    const name = `${b.repo}/${b.name}`
+    const line = { repo: b.repo, color: '', name: b.name }
     const on = sessionsOn(rows, places, b, b.name)
-    if (on.length === 0) return [{ label: clip(`${name} · ${texts.noSession}`), sessionId: '' }]
-    return on.map(s => ({ label: clip(`${name} · ${s.title}`), sessionId: s.id }))
+    if (on.length === 0) return [{ ...line, detail: texts.noSession, sessionId: '' }]
+    return on.map(s => ({ ...line, detail: s.title, sessionId: s.id }))
   })
 }
 
@@ -284,15 +354,15 @@ export function branchEntries(
  * instead of vanishing without a word.
  */
 export function failedEntries(failedRepos: readonly string[], texts: Texts): Entry[] {
-  return failedRepos.map(repo => ({ label: clip(`${repo} · ${texts.scanFailed}`), sessionId: '' }))
+  return failedRepos.map(repo => ({ repo, color: '', name: '', detail: texts.scanFailed, sessionId: '' }))
 }
 
 export function prEntries(prs: readonly PrRef[], rows: readonly SessionRef[], places: Places, texts: Texts): Entry[] {
   return prs.flatMap(pr => {
-    const name = `${pr.repo} #${pr.number}`
+    const line = { repo: pr.repo, color: '', name: `#${pr.number}` }
     const found = sessionsOn(rows, places, pr, pr.head, pr.number)
-    if (found.length === 0) return [{ label: clip(`${name} ${pr.title} · ${texts.noSession}`), sessionId: '' }]
-    return found.map(s => ({ label: clip(`${name} · ${s.title}`), sessionId: s.id }))
+    if (found.length === 0) return [{ ...line, name: `${line.name} ${pr.title}`, detail: texts.noSession, sessionId: '' }]
+    return found.map(s => ({ ...line, detail: s.title, sessionId: s.id }))
   })
 }
 
@@ -300,9 +370,24 @@ export function prEntries(prs: readonly PrRef[], rows: readonly SessionRef[], pl
 export function stateEntries(rows: readonly SessionRef[], state: string, places: Places, texts: Texts): Entry[] {
   return rows
     .filter(row => row.state === state)
-    .map(row => {
-      const repo = repoAt(row.cwd, places)?.name ?? ''
-      const title = row.title || texts.untitled
-      return { label: clip(repo ? `${repo} · ${title}` : title), sessionId: row.id }
-    })
+    .map(row => ({
+      repo: repoAt(row.cwd, places)?.name ?? '',
+      color: '',
+      name: row.title || texts.untitled,
+      detail: '',
+      sessionId: row.id,
+    }))
+}
+
+/**
+ * The counters with each entry in the color of its repository. Only the repositories in the
+ * lists take one: the others the scan found would use the colors up, and two in one list
+ * would share theirs.
+ */
+export function painted(items: readonly PillItem[]): PillItem[] {
+  const colors = repoColors(items.flatMap(item => item.entries.map(entry => entry.repo)).sort())
+  return items.map(item => ({
+    ...item,
+    entries: item.entries.map(entry => ({ ...entry, color: colors.get(entry.repo) ?? '' })),
+  }))
 }
