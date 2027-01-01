@@ -212,6 +212,12 @@ type Host = {
   layout?: unknown
   /** How many times the windows were asked for. */
   layoutCalls: number
+  /** What the app answers when asked to open a session in a pane: it does, when left out. */
+  split?: 'refused' | 'fails'
+  /** What each call to open a session in a pane asked for. */
+  splits: unknown[]
+  /** The toasts shown. */
+  toasts: string[]
 }
 
 /**
@@ -508,10 +514,19 @@ async function start($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], ro
       host.layoutCalls += 1
       return host.layout ? answer(host.layout)() : { value: { content: [], isError: true } }
     }
+    if (e.server === 'ccd_window' && e.tool === 'open_session_in') {
+      host.splits.push(e.args)
+      if (host.split === 'fails') return { deny: 'no such server' }
+      return { value: { content: [{ type: 'text', text: 'Opened, or not.' }], isError: host.split === 'refused' } }
+    }
     // The app lists 20 sessions unless asked for more.
     if (e.tool !== 'list_sessions' || e.args.limit !== 200) return { value: { content: [], isError: true } }
     host.sessionCalls += 1
     return answer(rows)()
+  })
+  on('ui.toast', (_, e) => {
+    host.toasts.push(e.text)
+    return { value: undefined }
   })
   const clock = mock.clock(on, { now: NOW })
   if (host.store !== null) mock.store(on, host.store)
@@ -535,6 +550,8 @@ const newHost = (more: Partial<Host> = {}): Host => ({
   sessionCalls: 0,
   selfCalls: [],
   layoutCalls: 0,
+  splits: [],
+  toasts: [],
   ...more,
 })
 
@@ -2830,7 +2847,7 @@ test('in groups, a list is as wide as its widest line, set in, or its widest hea
   const width = (entries: ReturnType<typeof entry>[]) =>
     listFor({
       items: [{ key: 'k', color: '', text: '', isDim: false, title: 'T', entries }],
-      rows: 14, listBackground: '', listHighlight: '', listLayout: 'groups',
+      rows: 14, clicks: settingsFrom({}).clicks, listBackground: '', listHighlight: '', listLayout: 'groups',
     }, { hovered: 'k' })?.width
   expect(width([entry('repo', 'a longer name')])).toBe(13 + 2 + 2)
   expect(width([entry('a-long-repository', 'name')])).toBe(17 + 2 + 2)
@@ -3461,3 +3478,190 @@ test('with the waiting counter off, a session that asked and finished counts as 
   await finish($)
   expect(await blue($, clock)).toBe('● 1')
 })
+
+/** What the app is asked for to open a session in a pane of its own. */
+const beside = (id: string) => ({ session_id: id, target: 'split' })
+
+for (const [name, press] of [
+  ['a middle click', { button: 'middle' }],
+  ['a click with Ctrl held', { button: 'left', ctrl: true }],
+] as const) {
+  test(`${name} on a line opens its session in a pane of its own, in place of no other`, async ($, on) => {
+    const host = newHost({ layout: HERE })
+    await start($, on, LINKED, host)
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    await texts(ui, 2)
+    await ui.pointer({ type: 'move', x: 1, y: 0 })
+    await texts(ui, 4)
+    await ui.pointer({ type: 'down', x: 3, y: 1, ...press })
+    await ui.pointer({ type: 'up', x: 3, y: 1, ...press })
+
+    await until(() => host.splits.length + host.opened.length > 0)
+    for (let i = 0; i < 20; i++) await tick()
+    expect(host.splits).toEqual([beside('local_s6')])
+    expect(host.opened).toEqual([])
+    expect(host.toasts).toEqual([])
+    await ui.unmount()
+  })
+
+  test(`${name} on a counter tied to one session opens it in a pane of its own`, async ($, on) => {
+    const host = newHost({ layout: HERE })
+    await start($, on, LINKED, host)
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    await texts(ui, 2)
+    await ui.pointer({ type: 'down', x: 5, y: 0, ...press })
+
+    await until(() => host.splits.length + host.opened.length > 0)
+    expect(host.splits).toEqual([beside('local_s1')])
+    expect(host.opened).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('a plain click asks for no pane, and a right click opens nothing', async ($, on) => {
+  const host = newHost({ layout: HERE })
+  await start($, on, LINKED, host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 2)
+  await ui.pointer({ type: 'down', x: 5, y: 0, button: 'right' })
+  await ui.pointer({ type: 'down', x: 5, y: 0, button: 'right', ctrl: true })
+  for (let i = 0; i < 20; i++) await tick()
+  expect(host.opened).toEqual([])
+  // The right click lit the counter and opened its list, which moved the counters down.
+  await ui.pointer({ type: 'leave', x: 0, y: 0 })
+  await settled(ui, ['⋎ 1', '↑ 1'])
+  await ui.pointer({ type: 'down', x: 5, y: 0, button: 'left' })
+  await until(() => host.opened.length > 0)
+  expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_s1'])
+  expect(host.splits).toEqual([])
+  await ui.unmount()
+})
+
+test('a session already in the grid is gone to, and not opened a second time', async ($, on) => {
+  const host = newHost({ layout: windows([pane('local_me', true), pane('local_s1')]) })
+  await start($, on, LINKED, host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 2)
+  await ui.post({ open: 'local_s1', beside: true })
+  await until(() => host.splits.length + host.opened.length > 0)
+  // The app's link goes to the pane that shows the session.
+  expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_s1'])
+  expect(host.splits).toEqual([])
+  await ui.unmount()
+})
+
+for (const [name, layout] of [
+  ['in a pop-out window alone', windows([pane('local_me', true)], [pane('local_s1')])],
+  ['who knows where, the app not saying', undefined],
+] as const) {
+  test(`a session shown ${name} gets a pane in the grid`, async ($, on) => {
+    const host = newHost({ layout })
+    await start($, on, LINKED, host)
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    await texts(ui, 2)
+    await ui.post({ open: 'local_s1', beside: true })
+    await until(() => host.splits.length + host.opened.length > 0)
+    expect(host.splits).toEqual([beside('local_s1')])
+    expect(host.opened).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('only a session the app listed gets a pane, with a link or without', async ($, on) => {
+  const host = newHost({ layout: HERE })
+  await start($, on, [{ ...LINKED[0], link: '' }, LINKED[4]], host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 2)
+  await ui.post({ open: 'local_nobody', beside: true })
+  // A post that does not say where is a plain click.
+  await ui.post({ open: 'local_s6', beside: 'yes' })
+  // The organization turned links off: a pane needs none.
+  await ui.post({ open: 'local_s1', beside: true })
+  await until(() => host.splits.length > 0 && host.opened.length > 0)
+  expect(host.splits).toEqual([beside('local_s1')])
+  expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_s6'])
+  await ui.unmount()
+})
+
+for (const [split, options, said] of [
+  ['refused', {}, 'The app did not open this session in the grid. Drag it there from the sidebar.'],
+  ['fails', { language: 'fr' }, "L'app n'a pas ouvert cette session dans la grille. Glissez-la depuis la barre latérale."],
+] as const) {
+  test(`a pane the app ${split === 'fails' ? 'cannot be asked for' : 'refuses'} is said, and no session is replaced`, { options }, async ($, on) => {
+    const host = newHost({ layout: HERE, split })
+    await start($, on, LINKED, host)
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    await texts(ui, 2)
+    await ui.post({ open: 'local_s1', beside: true })
+    await until(() => host.toasts.length > 0)
+    expect(host.toasts).toEqual([said])
+    expect(host.splits.length).toBe(1)
+    expect(host.opened).toEqual([])
+    await ui.unmount()
+  })
+}
+
+test('a middle click scrolls no list: neither by an arrow nor by the bar', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const ui = await long($, on, host)
+  const middle = { button: 'middle' } as const
+  await ui.pointer({ type: 'down', ...DOWN, ...middle })
+  await ui.pointer({ type: 'up', ...DOWN, ...middle })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.pointer({ type: 'down', x: BAR_X, y: 9, ...middle })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  expect(host.splits).toEqual([])
+  await ui.unmount()
+})
+
+/** What each click on a counter tied to one session does, by the settings. */
+const PRESSES = {
+  plain: { button: 'left' },
+  ctrl: { button: 'left', ctrl: true },
+  alt: { button: 'left', alt: true },
+  shift: { button: 'left', shift: true },
+  middle: { button: 'middle' },
+} as const
+type Did = Record<keyof typeof PRESSES, 'replace' | 'beside' | 'nothing'>
+
+for (const [name, options, want] of [
+  ['as they come', {}, { plain: 'replace', ctrl: 'beside', alt: 'replace', shift: 'replace', middle: 'beside' }],
+  ['a plain click set to beside', { clickOpens: 'beside' }, { plain: 'beside', ctrl: 'replace', alt: 'beside', shift: 'beside', middle: 'beside' }],
+  ['Alt as the other key', { otherClickKey: 'alt' }, { plain: 'replace', ctrl: 'replace', alt: 'beside', shift: 'replace', middle: 'beside' }],
+  [
+    'Shift as the other key, a plain click set to beside',
+    { clickOpens: 'beside', otherClickKey: 'shift' },
+    { plain: 'beside', ctrl: 'beside', alt: 'beside', shift: 'replace', middle: 'beside' },
+  ],
+  [
+    'no other key, the middle button off',
+    { otherClickKey: 'none', middleClickOpens: 'none' },
+    { plain: 'replace', ctrl: 'replace', alt: 'replace', shift: 'replace', middle: 'nothing' },
+  ],
+  ['the middle button set to replace', { middleClickOpens: 'replace' }, { plain: 'replace', ctrl: 'beside', alt: 'replace', shift: 'replace', middle: 'replace' }],
+] as [string, PluginOptions, Did][]) {
+  test(`what each click does, ${name}`, { options }, async ($, on) => {
+    const host = newHost({ layout: HERE })
+    await start($, on, LINKED, host)
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    const did: Partial<Did> = {}
+    for (const key of Object.keys(PRESSES) as (keyof Did)[]) {
+      await ui.pointer({ type: 'leave', x: 0, y: 0 })
+      await settled(ui, ['⋎ 1', '↑ 1'])
+      host.splits = []
+      host.opened = []
+      await ui.pointer({ type: 'down', x: 5, y: 0, ...PRESSES[key] })
+      for (let i = 0; i < 25 && host.splits.length + host.opened.length === 0; i++) await tick()
+      did[key] = host.splits.length > 0 ? 'beside' : host.opened.length > 0 ? 'replace' : 'nothing'
+    }
+    expect(did).toEqual(want)
+    await ui.unmount()
+  })
+}

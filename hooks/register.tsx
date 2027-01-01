@@ -593,7 +593,15 @@ async function openerHere($: EngineInterface, program: Program, link: string): P
   return [`${local}\\Microsoft\\WindowsApps\\claude-desktop.exe`, `--user-data-dir=${profile}`, '--', link]
 }
 
-/** The JSON one of the app's tools answers, or undefined when it failed. */
+/**
+ * Opens a session through the app's own link for it: in the pane that shows it already, else in
+ * place of another session.
+ */
+async function openLink($: EngineInterface, program: Program, row: SessionRef): Promise<void> {
+  if (row.link.startsWith('claude://')) await $.process.run(await openerHere($, program, row.link))
+}
+
+/** The text one of the app's tools answers, most often JSON, or undefined when it failed. */
 async function appAnswer(
   $: EngineInterface,
   server: string,
@@ -617,18 +625,37 @@ async function thisSession($: EngineInterface): Promise<{ id: string; state: str
 type Pane = { session_id?: string; focused?: boolean }
 type Panes = { panes: Pane[] }
 
-/**
- * The sessions in the panes of the app's windows, and of those the ones in the pane the
- * person is in, one a window; fails where the app cannot say.
- */
-async function sessionsInPanes($: EngineInterface): Promise<{ shown: Set<string>; active: Set<string> }> {
+/** The sessions in the panes of the app's windows, by where they are. */
+type Shown = {
+  shown: Set<string>
+  /** Those in the pane the person is in, one a window. */
+  active: Set<string>
+  /** Those in the main window's grid. */
+  grid: Set<string>
+}
+
+/** The sessions in the panes of the app's windows; fails where the app cannot say. */
+async function sessionsInPanes($: EngineInterface): Promise<Shown> {
   const layout = JSON.parse((await appAnswer($, WINDOWS, 'get_window_layout', {})) ?? '') as {
     main_window: Panes
     popout_windows: { windows?: Panes[] }
   }
   const panes = [layout.main_window, ...(layout.popout_windows.windows ?? [])].flatMap(w => w.panes)
   const ids = (among: Pane[]) => new Set(among.flatMap(pane => pane.session_id ?? []))
-  return { shown: ids(panes), active: ids(panes.filter(pane => pane.focused)) }
+  return { shown: ids(panes), active: ids(panes.filter(pane => pane.focused)), grid: ids(layout.main_window.panes) }
+}
+
+/**
+ * Opens a session in a pane of its own in the main window's grid. One that is there already is
+ * gone to, through its link. What the app refuses is said and goes no further: the link would
+ * put the session in place of another, which is what was not asked for.
+ */
+async function openBeside($: EngineInterface, program: Program, row: SessionRef, s: Settings): Promise<void> {
+  const isInGrid = await sessionsInPanes($).then(panes => panes.grid.has(row.id), () => false)
+  if (isInGrid) return openLink($, program, row)
+  const args = { session_id: row.id, target: 'split' }
+  const answer = await appAnswer($, WINDOWS, 'open_session_in', args).catch(() => undefined)
+  if (answer === undefined) $.ui.toast(TEXTS[s.language].notBeside)
 }
 
 /** The id of the session the mod runs in, '' until it was needed. */
@@ -802,16 +829,14 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // A press in the pill names a session: open it through the app's own link for it.
-  // The post comes from code, so only a session the app listed, with its link, is opened.
+  // A press in the pill names a session, and whether it opens beside the others.
+  // The post comes from code, so only a session the app listed is opened.
   on('ui.message', async ($, e, next) => {
-    const data = e.data as { open?: unknown } | null
+    const data = e.data as { open?: unknown; beside?: unknown } | null
     const id = typeof data?.open === 'string' ? data.open : ''
     const rows = (await $.state.get(COUNTS)).value?.rows ?? []
     const row = rows.find(r => r.id === id)
-    if (row && row.link.startsWith('claude://')) {
-      await $.process.run(await openerHere($, program, row.link))
-    }
+    if (row) await (data?.beside === true ? openBeside($, program, row, settings) : openLink($, program, row))
     return next(e)
   })
 
@@ -834,6 +859,7 @@ export const register: Register = (on, options) => {
     const props = {
       items,
       rows: e.props.floatRows,
+      clicks: settings.clicks,
       listLayout: settings.listLayout,
       listBackground: settings.listBackground,
       listHighlight: settings.listHighlight,

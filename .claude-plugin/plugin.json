@@ -1,7 +1,7 @@
 {
   "name": "session-dots",
-  "version": "0.15.0",
-  "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session",
+  "version": "0.16.0",
+  "description": "Counts sessions waiting on you, finished, at work, branches with no PR and open PRs above the prompt; hover lists the sessions of each counter, click opens the session, in place of another or in a pane beside them",
   "license": "MIT",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -164,6 +164,27 @@
       "title": "Open PRs: symbol",
       "description": "One to four characters drawn before the count",
       "default": "↑"
+    },
+    "clickOpens": {
+      "type": "string",
+      "title": "Click: opens the session",
+      "description": "replace puts the session in place of another; beside opens it in a new pane of the split view. Either way, one that a pane shows already is gone to",
+      "default": "replace",
+      "options": ["replace", "beside"]
+    },
+    "otherClickKey": {
+      "type": "string",
+      "title": "Click: key for the other way",
+      "description": "The key to hold for a click to do the other of replace and beside; none for no key",
+      "default": "ctrl",
+      "options": ["ctrl", "alt", "shift", "none"]
+    },
+    "middleClickOpens": {
+      "type": "string",
+      "title": "Middle click: opens the session",
+      "description": "beside opens the session in a new pane of the split view; replace puts it in place of another; none does nothing",
+      "default": "beside",
+      "options": ["beside", "replace", "none"]
     },
     "listLayout": {
       "type": "string",

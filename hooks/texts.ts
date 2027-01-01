@@ -1,4 +1,4 @@
-// The words of the hover lists, in each language the `language` setting offers.
+// The words of the hover lists and of the toast, in each language the `language` setting offers.
 
 import type { Language } from './settings'
 
@@ -15,6 +15,8 @@ export type Texts = {
   scanFailed: string
   /** In place of the title of a session that has none. */
   untitled: string
+  /** The toast for a session the app did not open in a pane of its own. */
+  notBeside: string
 }
 
 export const TEXTS: Record<Language, Texts> = {
@@ -27,6 +29,7 @@ export const TEXTS: Record<Language, Texts> = {
     noSession: 'no session',
     scanFailed: 'scan failed',
     untitled: 'untitled',
+    notBeside: 'The app did not open this session in the grid. Drag it there from the sidebar.',
   },
   fr: {
     waiting: 'En attente de réponse',
@@ -37,5 +40,6 @@ export const TEXTS: Record<Language, Texts> = {
     noSession: 'aucune session',
     scanFailed: 'scan impossible',
     untitled: 'sans titre',
+    notBeside: "L'app n'a pas ouvert cette session dans la grille. Glissez-la depuis la barre latérale.",
   },
 }

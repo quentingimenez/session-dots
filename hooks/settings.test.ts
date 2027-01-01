@@ -23,6 +23,7 @@ const DEFAULTS = {
     branches: { color: 'merged', glyph: '⋎' },
     prs: { color: 'success', glyph: '↑' },
   },
+  clicks: { plain: 'replace', key: 'ctrl', middle: 'beside' },
   listLayout: 'columns',
   listBackground: '#80808033',
   listHighlight: '#80808044',
@@ -59,6 +60,9 @@ test('every setting is read from its own option', () => {
     workingGlyph: 'R',
     branchesGlyph: 'B',
     prsGlyph: 'P',
+    clickOpens: 'beside',
+    otherClickKey: 'shift',
+    middleClickOpens: 'none',
     listLayout: 'groups',
     listBackground: '#ffffff',
     listHighlight: '#dddddd',
@@ -82,6 +86,7 @@ test('every setting is read from its own option', () => {
       branches: { color: '#333333', glyph: 'B' },
       prs: { color: '#444444', glyph: 'P' },
     },
+    clicks: { plain: 'beside', key: 'shift', middle: 'none' },
     listLayout: 'groups',
     listBackground: '#ffffff',
     listHighlight: '#dddddd',
@@ -130,6 +135,14 @@ test('a choice outside its values leaves the default', () => {
   expect(settingsFrom({ listLayout: 'groups' }).listLayout).toBe('groups')
   expect(settingsFrom({ listLayout: 'rows' }).listLayout).toBe('columns')
   expect(settingsFrom({ listLayout: '' }).listLayout).toBe('columns')
+  for (const key of ['ctrl', 'alt', 'shift', 'none']) expect(settingsFrom({ otherClickKey: key }).clicks.key).toBe(key)
+  for (const opens of ['beside', 'replace', 'none']) expect(settingsFrom({ middleClickOpens: opens }).clicks.middle).toBe(opens)
+  for (const bad of ['', 'meta', 'window']) {
+    const options = { clickOpens: bad, otherClickKey: bad, middleClickOpens: bad }
+    expect(settingsFrom(options).clicks).toEqual({ plain: 'replace', key: 'ctrl', middle: 'beside' })
+  }
+  // A plain click always opens: turned off, nothing would.
+  expect(settingsFrom({ clickOpens: 'none' }).clicks.plain).toBe('replace')
 })
 
 test('a toggle that is no boolean leaves the counter shown', () => {
@@ -205,6 +218,9 @@ test('the scan is told apart by what changes its result, not by how the pill loo
     { prsGlyph: 'P' },
     { listBackground: '#000000' },
     { listLayout: 'groups' },
+    { clickOpens: 'beside' },
+    { otherClickKey: 'alt' },
+    { middleClickOpens: 'none' },
     { scanSeconds: 300 },
     { ghCallsPerHour: 0 },
     { pollSeconds: 30 },
