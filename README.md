@@ -23,6 +23,10 @@ or write in it. Panes are looked at every `pollSeconds`, so a shorter visit can 
 Hover a counter to list what it counts, click a line to open its session. A counter at zero is
 hidden, and a `?` means its source could not be read.
 
+A list longer than the room above the message box shows what fits. Click `▲` or `▼` to move by a
+page (the figure beside it says how many lines are left that way), or pull the bar at its right.
+The mouse wheel does not scroll it: the app does not pass the wheel on to a mod.
+
 That is how it comes. Which counters are drawn, what they count, their colors and symbols, the
 language of the lists and how often GitHub is asked are all [settings](#settings).
 
@@ -90,7 +94,7 @@ Change them in `/config`. Every one has a default, so none has to be set.
 | `waitingColor` `unreadColor` `workingColor` `branchesColor` `prsColor` | `#e5b400` `#3b82f6` `#9ca3af` `#a371f7` `#3fb950` | Each counter's color: a hex color, or a key of your theme such as `warning` or `success` |
 | `waitingGlyph` `unreadGlyph` `workingGlyph` `branchesGlyph` `prsGlyph` | `●` `●` `●` `⎇` `↑` | Each counter's symbol, one to four characters |
 | `listBackground` | `inverseText` | The background of the hover list, a hex color or a key of your theme |
-| `listHighlight` | `promptBorder` | The background of the list's line under the pointer. A key your theme keeps for text, such as `subtle`, makes that line hard to read |
+| `listHighlight` | `promptBorder` | The background of the list's line under the pointer, and of the scroll bar's track. A key your theme keeps for text, such as `subtle`, makes that line hard to read |
 
 A value the mod cannot read (a color that is neither a hex color nor one word, a number out
 of its range, a symbol of five characters) falls back to its default or to the nearest bound.

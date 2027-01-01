@@ -776,7 +776,12 @@ export const register: Register = (on, options) => {
     }
     const { Box, Client } = elements
     const failed = await read($, failures)
-    const props = { items, listBackground: settings.listBackground, listHighlight: settings.listHighlight }
+    const props = {
+      items,
+      rows: e.props.floatRows,
+      listBackground: settings.listBackground,
+      listHighlight: settings.listHighlight,
+    }
 
     return (
       <Box width={0}>
