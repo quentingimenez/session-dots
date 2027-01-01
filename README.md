@@ -1,39 +1,23 @@
+<div align="center">
+
 # session-dots
 
-A Claude Code mod that draws a small row of counters above the message box, so you can see
-at a glance which sessions and branches wait for you.
+**See at a glance which Claude Code sessions, branches and pull requests wait for you.**
 
-| Counter | Meaning |
-| --- | --- |
-| yellow `●` | sessions waiting for an approval or an answer |
-| blue `●` | sessions that finished and were not read yet |
-| white `●` | sessions at work |
-| purple `⋎` | local branches with your commits, no pull request, and not on the default branch |
-| green `↑` | your open pull requests: those of the account `gh` is signed in to |
+[![verify](https://github.com/quentingimenez/session-dots/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/quentingimenez/session-dots/actions/workflows/verify.yml)
+[![version](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2Fquentingimenez%2Fsession-dots%2Fmain%2F.claude-plugin%2Fplugin.json&query=%24.version&label=version&color=8a63d2)](.claude-plugin/plugin.json)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-The app shows a question that ends a turn, the one in the box with buttons under the answer, as
-a finished turn: blue, then nothing once it was read. The mod keeps such a session yellow until
-you write in it again, this session included. Closing the box without an answer does not count
-as one: the mod cannot see it. A session has to run the mod for its questions to be known.
+[Install](#install) · [Counters](#counters) · [Settings](#settings) · [GitHub quota](#github-quota) · [Updating](#updating) · [Development](#development)
 
-The app also takes a session it shows in any pane of a split view as read: one that finishes
-beside the pane you are in gets no blue dot. The mod counts it as blue until you go to its pane
-or write in it. Panes are looked at every `pollSeconds`, so a shorter visit can be missed.
+<img src="docs/counters.svg" width="720" alt="Five counters above the message box: 2 sessions waiting, 1 finished, 2 at work, 5 branches with no pull request, 2 open pull requests. The list of the branches is open, each line with its repository in a color of its own.">
 
-Hover a counter to list what it counts, click a line to open its session. A counter at zero is
-hidden, and a `?` means its source could not be read.
+<sub>An illustration, with made-up repositories.</sub>
 
-Each line starts with its repository, in a color of its own that is the same in every list. Two
-repositories share a color only when the lists hold more than six of them. Set `listLayout` to
-`groups` to have the lines of a repository under its name instead, with a stripe of its color
-down the side.
+</div>
 
-A list longer than the room above the message box shows what fits. Click `▲` or `▼` to move by a
-page (the figure beside it says how many lines are left that way), or pull the bar at its right.
-The mouse wheel does not scroll it: the app does not pass the wheel on to a mod.
-
-That is how it comes. Which counters are drawn, what they count, their colors and symbols, the
-language of the lists and how often GitHub is asked are all [settings](#settings).
+session-dots is a Claude Code mod that draws a small row of counters above the message box.
+Hover a counter to list what it counts, click a line to open its session.
 
 ## Install
 
@@ -43,33 +27,98 @@ At the prompt of a terminal session:
 /plugin install session-dots --marketplace quentingimenez/session-dots
 ```
 
-From a shell:
+Or from a shell:
 
 ```
 claude plugin install session-dots --marketplace quentingimenez/session-dots
 ```
 
-## Requirements
+Every setting has a default. If your repositories are not in `~/code`, set
+[`codeRoot`](#settings) in `/config`.
 
-- Claude Code 2.1.356, the version it is tested with. The tests do not pass on 2.1.318.
-- The Claude desktop app, for the three session counters: they read its list of sessions, and
-  a click opens a session through `explorer.exe` on Windows, `open` on macOS and `xdg-open`
-  on Linux. Without the app, turn those three counters off: the two others work alone.
-  With a second account in an app of its own (`claude-desktop.exe --user-data-dir=<folder>`),
-  each app counts its own sessions, and on Windows a click opens them in that app, through
-  `claude-desktop.exe`. On macOS and Linux the link goes to the app the system picks.
-- `git`, and `gh` signed in to GitHub, for the branch and pull request counters. With both
-  turned off neither is run.
-- Your repositories under one or several folders: `~/code`, or those you name.
+### Requirements
 
-The mod is written and used on Windows. macOS and Linux are covered by its tests, which CI
-runs on the three systems, and not by daily use.
+| For | You need |
+| --- | --- |
+| The mod | Claude Code 2.1.356, the version it is tested with. The tests do not pass on 2.1.318 |
+| The three session counters | The Claude desktop app. Without it, turn them off: the two others work alone |
+| The branch and pull request counters | `git`, and `gh` signed in to GitHub. With both counters off, neither is run |
+
+The mod is written and used on Windows. macOS and Linux are covered by its tests, which CI runs
+on the three systems, and not by daily use.
+
+<details>
+<summary>How a click opens a session, and what a second account changes</summary>
+
+The session counters read the app's list of sessions, and a click opens a session through
+`explorer.exe` on Windows, `open` on macOS and `xdg-open` on Linux.
+
+With a second account in an app of its own (`claude-desktop.exe --user-data-dir=<folder>`), each
+app counts its own sessions, and on Windows a click opens them in that app, through
+`claude-desktop.exe`. On macOS and Linux the link goes to the app the system picks.
+
+</details>
+
+## Counters
+
+| Counter | What it counts |
+| --- | --- |
+| 🟡 yellow `●` | Sessions waiting for an approval or an answer |
+| 🔵 blue `●` | Sessions that finished and were not read yet |
+| ⚪ white `●` | Sessions at work |
+| 🟣 purple `⋎` | Local branches with your commits, no pull request, and not on the default branch |
+| 🟢 green `↑` | Your open pull requests: those of the account `gh` is signed in to |
+
+A counter at zero is hidden, and a `?` means its source could not be read.
+
+<details>
+<summary>When a session counts as waiting or unread</summary>
+
+**Questions stay yellow.** The app shows a question that ends a turn, the one in the box with
+buttons under the answer, as a finished turn: blue, then nothing once it was read. The mod keeps
+such a session yellow until you write in it again, this session included. Closing the box without
+an answer does not count as one: the mod cannot see it. A session has to run the mod for its
+questions to be known.
+
+**A side pane is not read.** The app also takes a session it shows in any pane of a split view as
+read: one that finishes beside the pane you are in gets no blue dot. The mod counts it as blue
+until you go to its pane or write in it. Panes are looked at every `pollSeconds`, so a shorter
+visit can be missed.
+
+</details>
+
+### Lists
+
+Each line starts with its repository, in a color of its own that is the same in every list. Two
+repositories share a color only when the lists hold more than six of them.
+
+Set `listLayout` to `groups` to have the lines of a repository under its name instead, with a
+stripe of its color down the side:
+
+<div align="center">
+<img src="docs/list-groups.svg" width="720" alt="The same list of branches in the groups layout: each repository's name is a heading over its lines, with a stripe of its color down the side.">
+</div>
+
+A list longer than the room above the message box shows what fits. Click `▲` or `▼` to move by a
+page (the figure beside it says how many lines are left that way), or pull the bar at its right.
+The mouse wheel does not scroll it: the app does not pass the wheel on to a mod.
 
 ## Settings
 
-Change them in `/config`. Every one has a default, so none has to be set.
+Change them in `/config`. The ones most likely to matter to you:
 
-### What is scanned
+| To | Set |
+| --- | --- |
+| Scan other folders than `~/code` | `codeRoot` to `~/work;~/oss` |
+| Find repositories sorted by owner, `~/code/org/repo` | `scanDepth` to `2` |
+| Count the branches you committed to with another address | `myEmails` to that address |
+| Hide a counter | `showWaiting`, `showUnread`, `showWorking`, `showBranches` or `showPrs` to off |
+| Have the lists in French | `language` to `fr` |
+
+All of them, by subject:
+
+<details>
+<summary><b>What is scanned</b>: folders, depth, repositories left out</summary>
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -77,7 +126,10 @@ Change them in `/config`. Every one has a default, so none has to be set.
 | `scanDepth` | `1` | How many levels under each folder are searched for repositories, 1 to 4. With 2, `~/code/org/repo` is found and listed as `org/repo`. A repository is not searched further down, and neither is a hidden folder or `node_modules`. Each level adds folder reads to every scan |
 | `ignoreRepos` | none | Repositories that are not scanned, separated by `;`: a name as the lists show it (`repo`, `org/repo`), or a folder of repositories (`org`) |
 
-### What is counted
+</details>
+
+<details>
+<summary><b>What is counted</b>: whose pull requests and branches, which counters</summary>
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -86,7 +138,10 @@ Change them in `/config`. Every one has a default, so none has to be set.
 | `myEmails` | none | Commit addresses that are yours besides each repository's `user.email`, separated by `;`: a GitHub noreply address, a work and a personal one |
 | `showWaiting` `showUnread` `showWorking` `showBranches` `showPrs` | on | Draws each counter, or not |
 
-### How often
+</details>
+
+<details>
+<summary><b>How often</b>: scans, GitHub calls, session checks</summary>
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -94,7 +149,10 @@ Change them in `/config`. Every one has a default, so none has to be set.
 | `ghCallsPerHour` | `1000` | The most `gh` calls the scans may make in an hour. `0` sets no limit |
 | `pollSeconds` | `5` | How often the list of sessions is read, 1 at least |
 
-### How it looks
+</details>
+
+<details>
+<summary><b>How it looks</b>: language, colors, symbols, lists</summary>
 
 | Setting | Default | Effect |
 | --- | --- | --- |
@@ -105,6 +163,8 @@ Change them in `/config`. Every one has a default, so none has to be set.
 | `listBackground` | `#80808033` | The background of the hover list, a hex color or a key of your theme. The default is a see-through grey, over the theme's own background |
 | `listHighlight` | `#80808044` | The background of the list's line under the pointer, and of the scroll bar's track. A key your theme keeps for text, such as `subtle`, makes that line hard to read |
 
+</details>
+
 A value the mod cannot read (a color that is neither a hex color nor one word, a number out
 of its range, a symbol of five characters) falls back to its default or to the nearest bound.
 
@@ -114,6 +174,16 @@ GitHub's hourly quota, about 5,000 requests for a signed-in account, belongs to 
 and not to a session: it is shared with everything else you do with `gh`. All the open
 sessions therefore share one scan through the mod's store: one session claims it, the others
 show its result.
+
+By default the scans make at most 1,000 `gh` calls an hour. To spend less:
+
+- raise `scanSeconds`, or lower `ghCallsPerHour`;
+- name the repositories you do not work in under `ignoreRepos`;
+- turn the branch counter off (no second call per repository), or both counters off (no call
+  at all).
+
+<details>
+<summary>What a scan costs</summary>
 
 A scan runs `gh`:
 
@@ -127,24 +197,22 @@ minute. `ghCallsPerHour` keeps it lower: each scan counts its calls, and the wai
 next one grows until that pace holds. At the default of 1,000 an hour, 20 repositories are
 scanned every 72 to 148 seconds.
 
-To spend less:
+</details>
 
-- raise `scanSeconds`, or lower `ghCallsPerHour`;
-- name the repositories you do not work in under `ignoreRepos`;
-- turn the branch counter off (no second call per repository), or both counters off (no call
-  at all).
+> [!TIP]
+> `scan failed` next to a repository means that one of its `git` or `gh` commands failed. When
+> every repository shows it, check the quota with `gh api rate_limit`.
 
-`scan failed` next to a repository means that one of its `git` or `gh` commands failed. When
-every repository shows it, check the quota with `gh api rate_limit`.
-
-## Updating every open session
+## Updating
 
 Installed as above, the mod is a copy made at install time. A new version reaches a session
 through `claude plugin update`, then `/reload-plugins` typed in that session: one session at a
 time.
 
-To update all the open sessions at once, with none restarted, have them load the mod from a
-clone that they watch.
+<details>
+<summary><b>Update every open session at once</b>, with none restarted</summary>
+
+Have the sessions load the mod from a clone that they watch.
 
 1. Clone the repository outside your code folder, so that the mod does not count the clone:
 
@@ -168,6 +236,8 @@ clone that they watch.
 Each session then loads the mod from the clone, in place of an installed copy of the same name,
 and loads it again whenever a file of the mod changes there. The clone has its own settings:
 those you had changed, set them again in `/config`.
+
+### Reload the clone
 
 From a checkout of this repository, the clone included:
 
@@ -195,6 +265,8 @@ step 2 keeps its version until it restarts.
 One run is enough for several accounts: the sessions of every app that shares `~/.claude` watch
 the same clone.
 
+</details>
+
 ## Development
 
 ```
@@ -205,6 +277,14 @@ It validates the mod and runs its tests with the Claude Code version named in `p
 fetched through `npx`, then runs the tests of `npm run reload` with `node --test`. CI runs the
 same command on every pull request, on Windows, Linux and macOS.
 
+| Path | What it holds |
+| --- | --- |
+| [`hooks/register.tsx`](hooks/register.tsx) | The mod's entry: reads the sessions, scans the repositories, builds the counters |
+| [`hooks/pill.tsx`](hooks/pill.tsx) | Draws the counters and their lists |
+| [`hooks/pill-model.ts`](hooks/pill-model.ts) | What is drawn and where the pointer lands on it, as plain functions |
+| [`hooks/settings.ts`](hooks/settings.ts) | Checks the settings that [`plugin.json`](.claude-plugin/plugin.json) declares |
+| [`scripts/reload.mjs`](scripts/reload.mjs) | `npm run reload` |
+
 ## License
 
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE)
