@@ -7,8 +7,8 @@ at a glance which sessions and branches wait for you.
 | --- | --- |
 | yellow `●` | sessions waiting for an approval or an answer |
 | blue `●` | sessions that finished and were not read yet |
-| grey `●` | sessions at work |
-| purple `⎇` | local branches with your commits, no pull request, and not on the default branch |
+| white `●` | sessions at work |
+| purple `⋎` | local branches with your commits, no pull request, and not on the default branch |
 | green `↑` | your open pull requests: those of the account `gh` is signed in to |
 
 The app shows a question that ends a turn, the one in the box with buttons under the answer, as
@@ -22,6 +22,11 @@ or write in it. Panes are looked at every `pollSeconds`, so a shorter visit can 
 
 Hover a counter to list what it counts, click a line to open its session. A counter at zero is
 hidden, and a `?` means its source could not be read.
+
+Each line starts with its repository, in a color of its own that is the same in every list. Two
+repositories share a color only when the lists hold more than six of them. Set `listLayout` to
+`groups` to have the lines of a repository under its name instead, with a stripe of its color
+down the side.
 
 A list longer than the room above the message box shows what fits. Click `▲` or `▼` to move by a
 page (the figure beside it says how many lines are left that way), or pull the bar at its right.
@@ -94,10 +99,11 @@ Change them in `/config`. Every one has a default, so none has to be set.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `language` | `en` | The language of the lists: `en` or `fr` |
-| `waitingColor` `unreadColor` `workingColor` `branchesColor` `prsColor` | `#e5b400` `#3b82f6` `#9ca3af` `#a371f7` `#3fb950` | Each counter's color: a hex color, or a key of your theme such as `warning` or `success` |
-| `waitingGlyph` `unreadGlyph` `workingGlyph` `branchesGlyph` `prsGlyph` | `●` `●` `●` `⎇` `↑` | Each counter's symbol, one to four characters |
-| `listBackground` | `inverseText` | The background of the hover list, a hex color or a key of your theme |
-| `listHighlight` | `promptBorder` | The background of the list's line under the pointer, and of the scroll bar's track. A key your theme keeps for text, such as `subtle`, makes that line hard to read |
+| `waitingColor` `unreadColor` `workingColor` `branchesColor` `prsColor` | `warning` `suggestion` `text` `merged` `success` | Each counter's color: a key of your theme, or a hex color such as `#e5b400` |
+| `waitingGlyph` `unreadGlyph` `workingGlyph` `branchesGlyph` `prsGlyph` | `●` `●` `●` `⋎` `↑` | Each counter's symbol, one to four characters |
+| `listLayout` | `columns` | How the lists tell repositories apart. `columns`: a column of their names, each in its color. `groups`: the lines of each repository under its name, with a stripe of its color |
+| `listBackground` | `#80808033` | The background of the hover list, a hex color or a key of your theme. The default is a see-through grey, over the theme's own background |
+| `listHighlight` | `#80808044` | The background of the list's line under the pointer, and of the scroll bar's track. A key your theme keeps for text, such as `subtle`, makes that line hard to read |
 
 A value the mod cannot read (a color that is neither a hex color nor one word, a number out
 of its range, a symbol of five characters) falls back to its default or to the nearest bound.

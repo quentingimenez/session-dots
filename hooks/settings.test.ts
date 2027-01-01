@@ -17,14 +17,15 @@ const DEFAULTS = {
   language: 'en',
   show: { waiting: true, unread: true, working: true, branches: true, prs: true },
   look: {
-    waiting: { color: '#e5b400', glyph: '●' },
-    unread: { color: '#3b82f6', glyph: '●' },
-    working: { color: '#9ca3af', glyph: '●' },
-    branches: { color: '#a371f7', glyph: '⎇' },
-    prs: { color: '#3fb950', glyph: '↑' },
+    waiting: { color: 'warning', glyph: '●' },
+    unread: { color: 'suggestion', glyph: '●' },
+    working: { color: 'text', glyph: '●' },
+    branches: { color: 'merged', glyph: '⋎' },
+    prs: { color: 'success', glyph: '↑' },
   },
-  listBackground: 'inverseText',
-  listHighlight: 'promptBorder',
+  listLayout: 'columns',
+  listBackground: '#80808033',
+  listHighlight: '#80808044',
 }
 
 test('with nothing set, every setting has its default', () => {
@@ -58,6 +59,7 @@ test('every setting is read from its own option', () => {
     workingGlyph: 'R',
     branchesGlyph: 'B',
     prsGlyph: 'P',
+    listLayout: 'groups',
     listBackground: '#ffffff',
     listHighlight: '#dddddd',
   })
@@ -80,6 +82,7 @@ test('every setting is read from its own option', () => {
       branches: { color: '#333333', glyph: 'B' },
       prs: { color: '#444444', glyph: 'P' },
     },
+    listLayout: 'groups',
     listBackground: '#ffffff',
     listHighlight: '#dddddd',
   })
@@ -124,6 +127,9 @@ test('a choice outside its values leaves the default', () => {
   expect(settingsFrom({ prScope: '' }).prScope).toBe('mine')
   expect(settingsFrom({ branchScope: '' }).branchScope).toBe('mine')
   expect(settingsFrom({ language: '' }).language).toBe('en')
+  expect(settingsFrom({ listLayout: 'groups' }).listLayout).toBe('groups')
+  expect(settingsFrom({ listLayout: 'rows' }).listLayout).toBe('columns')
+  expect(settingsFrom({ listLayout: '' }).listLayout).toBe('columns')
 })
 
 test('a toggle that is no boolean leaves the counter shown', () => {
@@ -162,19 +168,19 @@ test('a color is a hex value or a name, anything else leaves the default', () =>
   }
   expect(color('  #fff ')).toBe('#fff')
   for (const bad of ['', '#', '#12', '#12345', '#1234567', '#123456789', '#ggg', 'fff#', 'x#fff', 'red#fff', 'red;blue', 'url(x)', 'rgb(1,2,3)', '-red', '9lives', 'a b']) {
-    expect(color(bad)).toBe('#3fb950')
+    expect(color(bad)).toBe('success')
   }
   expect(color(`a${'b'.repeat(31)}`)).toBe(`a${'b'.repeat(31)}`)
-  expect(color(`a${'b'.repeat(32)}`)).toBe('#3fb950')
-  expect(settingsFrom({ listBackground: 'no good' }).listBackground).toBe('inverseText')
-  expect(settingsFrom({ listHighlight: 'no good' }).listHighlight).toBe('promptBorder')
+  expect(color(`a${'b'.repeat(32)}`)).toBe('success')
+  expect(settingsFrom({ listBackground: 'no good' }).listBackground).toBe('#80808033')
+  expect(settingsFrom({ listHighlight: 'no good' }).listHighlight).toBe('#80808044')
 })
 
 test('a symbol is one to four characters with no blank, anything else leaves the default', () => {
   const glyph = (value: string) => settingsFrom({ branchesGlyph: value }).look.branches.glyph
   for (const ok of ['◆', 'PR', 'abcd', '🟡', '🟡🟡🟡🟡']) expect(glyph(ok)).toBe(ok)
   expect(glyph(' ▶ ')).toBe('▶')
-  for (const bad of ['', '   ', 'abcde', 'a b', 'a\tb', 'a\u0007', '🟡🟡🟡🟡🟡']) expect(glyph(bad)).toBe('⎇')
+  for (const bad of ['', '   ', 'abcde', 'a b', 'a\tb', 'a\u0007', '🟡🟡🟡🟡🟡']) expect(glyph(bad)).toBe('⋎')
 })
 
 test('the scan is told apart by what changes its result, not by how the pill looks', () => {
@@ -198,6 +204,7 @@ test('the scan is told apart by what changes its result, not by how the pill loo
     { prsColor: '#000000' },
     { prsGlyph: 'P' },
     { listBackground: '#000000' },
+    { listLayout: 'groups' },
     { scanSeconds: 300 },
     { ghCallsPerHour: 0 },
     { pollSeconds: 30 },
