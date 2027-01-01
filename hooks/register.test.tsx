@@ -200,6 +200,10 @@ type Host = {
   self?: Record<string, unknown>
   /** What each call for one session asked for. */
   selfCalls: string[]
+  /** The app's windows, as get_window_layout spells them; a call for them fails when left out. */
+  layout?: unknown
+  /** How many times the windows were asked for. */
+  layoutCalls: number
 }
 
 /**
@@ -393,9 +397,27 @@ const tick = () =>
 // The pill draws its blanks as U+2800 (see the test on drawn cells): read them as spaces.
 const plain = (text: string) => text.replace(/⠀/g, ' ')
 
-/** The pill's words, its blank separators left out. */
+type Drawn = { type: string; props: Record<string, unknown>; children: unknown[] }
+
+/** The Texts drawn inside an element, in order. */
+function textsIn(of: unknown): Drawn[] {
+  if (typeof of !== 'object' || of === null) return []
+  const el = of as Drawn
+  return el.type === 'Text' ? [el] : (el.children ?? []).flatMap(textsIn)
+}
+
+/** The pill's words: the open list's title and lines, then the counters. */
 async function shown(ui: Ui) {
-  return (await ui.findAll(Q)).map(t => plain(t.text)).filter(t => t.trim() !== '')
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  const list = await listTexts(ui)
+  const items = boxes.filter(b => b.key?.startsWith('counter-'))
+  return [...list.map(t => t.children.join('')), ...items.map(b => plain(b.text))]
+}
+
+/** The open list's Texts: its title, then its lines. */
+async function listTexts(ui: Ui) {
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  return boxes.filter(b => b.key === 'list').flatMap(textsIn)
 }
 
 /** Waits until the drawing holds `want` texts (or a second has passed), then answers them. */
@@ -434,11 +456,21 @@ async function listOf(ui: Ui, counters: string[], n: number, lines: number) {
   return (await texts(ui, counters.length + 1 + lines)).slice(0, -counters.length)
 }
 
+/** The counters as drawn, each with the color and dimness that all its parts share. */
+async function counters(ui: Ui) {
+  const boxes = (await ui.findAll({ type: 'Box', in: 'pill' })).filter(b => b.key?.startsWith('counter-'))
+  return boxes.map(b => {
+    const styles = textsIn(b).map(t => JSON.stringify([t.props.color, t.props.dimColor]))
+    expect(new Set(styles).size).toBe(1)
+    const [color, dimColor] = JSON.parse(styles[0] ?? '[]') as [string, boolean]
+    return { text: plain(b.text), color, dimColor }
+  })
+}
+
 /** The counters as drawn, each with its color. */
 async function colored(ui: Ui, want: number) {
   await texts(ui, want)
-  const drawn = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
-  return drawn.map(t => [plain(t.text), t.props.color])
+  return (await counters(ui)).map(c => [c.text, c.color])
 }
 
 async function start($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], rows: unknown, host: Host) {
@@ -446,6 +478,10 @@ async function start($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], ro
     if (e.tool === 'get_session') {
       host.selfCalls.push(JSON.stringify(e.args))
       return host.self ? answer(host.self)() : { value: { content: [], isError: true } }
+    }
+    if (e.server === 'ccd_window' && e.tool === 'get_window_layout') {
+      host.layoutCalls += 1
+      return host.layout ? answer(host.layout)() : { value: { content: [], isError: true } }
     }
     // The app lists 20 sessions unless asked for more.
     if (e.tool !== 'list_sessions' || e.args.limit !== 200) return { value: { content: [], isError: true } }
@@ -471,6 +507,7 @@ const newHost = (more: Partial<Host> = {}): Host => ({
   ranIn: new Set(),
   sessionCalls: 0,
   selfCalls: [],
+  layoutCalls: 0,
   ...more,
 })
 
@@ -880,6 +917,66 @@ test('the pill row holds no space, so the app hands over the pointer on every ce
   await ui.unmount()
 })
 
+// The app answers the pointer in cells of one digit's width. "⎇" and U+2800 are drawn
+// wider than that (seen in the app, 2027-01-01: 12 cells drawn 14 wide), so a row laid out
+// by its glyphs puts its leftmost counter outside the cells the model gives it.
+test('every part of the row is as wide as the model says, however wide its glyphs are', async ($, on) => {
+  await start($, on, DOTTED, newHost())
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['● 2', '● 1', '● 1', '⎇ 1', '↑ 1']
+  expect(await settled(ui, pill)).toEqual(pill)
+  const all = await ui.findAll({ type: 'Box', in: 'pill' })
+  const parts = all.filter(b => b.props.width !== undefined)
+  const counter = (symbol: string, count: string) => [[`${symbol}⠀`, 2, 0], [count, 1, 0]]
+  const gap = ['⠀', 1, 0]
+  expect(parts.map(b => [b.text, b.props.width, b.props.flexShrink])).toEqual([
+    ...counter('●', '2'), gap, ...counter('●', '1'), gap, ...counter('●', '1'), gap, ...counter('⎇', '1'), gap, ...counter('↑', '1'),
+  ])
+  // In a symbol's two cells the blank is cut, never the symbol.
+  const symbols = all.filter(b => b.text === '⎇' && b.key === undefined)
+  expect(symbols.map(b => b.props.flexShrink)).toEqual([0])
+  const wraps = (await ui.findAll(Q)).map(t => [t.text, t.props.wrap])
+  expect(wraps.slice(-3)).toEqual([['↑', undefined], ['⠀', 'clip'], ['1', undefined]])
+  // Nothing is drawn outside those parts: the pill's outermost box reads the same.
+  expect(all[0]?.text).toBe(parts.map(b => b.text).join(''))
+  // No counter gives way either, in a pane too narrow for the row.
+  expect(all.filter(b => b.key?.startsWith('counter-')).map(b => b.props.flexShrink)).toEqual([0, 0, 0, 0, 0])
+  await ui.unmount()
+})
+
+test('the counter whose list is open is underlined, and it alone', async ($, on) => {
+  await start($, on, DOTTED, newHost({ quiet: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const lines = async () => {
+    const boxes = (await ui.findAll({ type: 'Box', in: 'pill' })).filter(b => b.key?.startsWith('counter-'))
+    return boxes.map(b => textsIn(b).map(t => t.props.underline))
+  }
+  await texts(ui, 3)
+  const off = [false, false, false]
+  expect(await lines()).toEqual([off, off, off])
+  await ui.pointer({ type: 'move', x: 5, y: 0 })
+  await texts(ui, 5)
+  expect(await lines()).toEqual([off, [true, true, true], off])
+  await ui.unmount()
+})
+
+test('the open list is as wide as the model says, and cuts a label drawn wider', async ($, on) => {
+  await start($, on, DOTTED, newHost({ quiet: true }))
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 3)
+  await ui.pointer({ type: 'move', x: 1, y: 0 })
+  await texts(ui, 6)
+  const list = (await ui.findAll({ type: 'Box', in: 'pill' })).find(b => b.key === 'list')
+  // "Waiting for an answer", its widest line, and a cell of padding each side.
+  expect(list?.props.width).toBe(21 + 2)
+  const labels = (await ui.findAll(Q)).filter(t => [...t.text].length > 1)
+  expect(labels.map(t => t.props.wrap)).toEqual(['truncate-end', 'truncate-end', 'truncate-end'])
+  await ui.unmount()
+})
+
 test('the blank between two counters keeps the open list', async ($, on) => {
   await start($, on, DOTTED, newHost({ quiet: true }))
 
@@ -1112,13 +1209,13 @@ const HUGE = {
 
 /** The counters of the pill drawn now, whatever its key, or null while it is dead. */
 async function alive(ui: {
-  findAll: (q: { type: 'Client' } | { type: 'Text'; in: string }) => Promise<{ key?: string; text: string }[]>
+  findAll: (q: { type: 'Client' } | { type: 'Box'; in: string }) => Promise<{ key?: string; text: string }[]>
 }) {
   const [client] = await ui.findAll({ type: 'Client' })
   if (!client?.key) return null
   try {
-    const found = await ui.findAll({ type: 'Text', in: client.key })
-    return { key: client.key, texts: found.map(t => plain(t.text)).filter(t => t.trim() !== '') }
+    const found = (await ui.findAll({ type: 'Box', in: client.key })).filter(b => b.key?.startsWith('counter-'))
+    return { key: client.key, texts: found.map(b => plain(b.text)) }
   } catch {
     return null
   }
@@ -1341,9 +1438,9 @@ test('with the branch counter off, a failed scan is marked on the PR counter', {
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await texts(ui, 1)
-  const marks = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
+  const marks = await counters(ui)
   // Dim like every mark, so that it is not read as a count.
-  expect(marks.map(t => [plain(t.text), t.props.color, t.props.dimColor])).toEqual([['↑ ?', '#3fb950', true]])
+  expect(marks.map(c => [c.text, c.color, c.dimColor])).toEqual([['↑ ?', '#3fb950', true]])
   await ui.unmount()
 })
 
@@ -1414,6 +1511,16 @@ test('each counter is drawn in the color and with the symbol set for it', { opti
   await ui.unmount()
 })
 
+test('a symbol of several characters is drawn whole, in as many cells', { options: DRESSED }, async ($, on) => {
+  await start($, on, DOTTED, newHost())
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await until(() => false)
+  const parts = (await ui.findAll({ type: 'Box', in: 'pill' })).filter(b => b.text === 'br⠀')
+  expect(parts.map(b => b.props.width)).toEqual([3])
+  await ui.unmount()
+})
+
 test('a question mark is drawn with the symbol and color of its counter', { options: DRESSED }, async ($, on) => {
   on('mcp.call', () => ({ value: { content: [], isError: true } }))
   mock.clock(on, { now: NOW })
@@ -1424,9 +1531,9 @@ test('a question mark is drawn with the symbol and color of its counter', { opti
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await texts(ui, 2)
-  const marks = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
+  const marks = await counters(ui)
   // Dim, so that a mark is not read as a count.
-  expect(marks.map(t => [plain(t.text), t.props.color, t.props.dimColor])).toEqual([
+  expect(marks.map(c => [c.text, c.color, c.dimColor])).toEqual([
     ['… ?', '#222222', true],
     ['br ?', '#333333', true],
   ])
@@ -1438,8 +1545,8 @@ test('a count is not drawn dim', async ($, on) => {
 
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   await texts(ui, 1)
-  const [count] = (await ui.findAll(Q)).filter(t => plain(t.text).trim() !== '')
-  expect(count?.props.dimColor).toBe(false)
+  const [count] = await counters(ui)
+  expect(count?.dimColor).toBe(false)
   await ui.unmount()
 })
 
@@ -2081,6 +2188,20 @@ test('a line that opens nothing is drawn dim', async ($, on) => {
   await ui.unmount()
 })
 
+test('a line that opens nothing is not dim while it is lit', async ($, on) => {
+  const clock = await start($, on, [], newHost({ ghFailsIn: 'A' }))
+  await clock.settle()
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await listOf(ui, ['⎇ 1'], 0, 2)
+  await ui.pointer({ type: 'move', x: 1, y: 1 })
+  for (let i = 0; i < 5; i++) await tick()
+  const lit = (await listTexts(ui)).map(t => t.props.dimColor)
+  // The title, the line under the pointer, the other line.
+  expect(lit).toEqual([true, false, true])
+  await ui.unmount()
+})
+
 test('a line that opens a session is not drawn dim, beside one that opens nothing', { options: { prScope: 'all' } }, async ($, on) => {
   const clock = await start($, on, LINKED, newHost())
   await clock.settle()
@@ -2248,6 +2369,7 @@ function fakeTurns(on: On, result: Record<string, unknown> = { result: 'Shown' }
   on('tool.call', () => result as never)
   on('prompt.submit', (_, e) => (dropped ? { drop: 'no' } : { text: e.text }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
 }
 
 const wrapUp = ($: Dollar, args: Record<string, unknown>) => $.tool.call({ tool: WRAP_UP, ...args } as never)
@@ -2258,15 +2380,20 @@ const say = ($: Dollar, kind: Kind, more: Record<string, unknown> = {}) =>
 /** A session with nothing to do with the questions: the pill is always drawn, so a missing yellow is seen. */
 const OTHER = { sessionId: 'other', title: 'Other', state: 'unread' }
 
-/** The yellow counter's figure at the next poll, '' when it is not drawn. */
-async function yellow($: Dollar, clock: { advance: (ms: number) => Promise<unknown> }) {
+type Clock = { advance: (ms: number) => Promise<unknown> }
+
+/** The figure of the counter drawn in `color` at the next poll, '' when it is not drawn. */
+async function figure($: Dollar, clock: Clock, color: string) {
   await clock.advance(5_000)
   await tick()
   const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
   const drawn = await colored(ui, 1)
   await ui.unmount()
-  return String(drawn.find(([, color]) => color === '#e5b400')?.[0] ?? '')
+  return String(drawn.find(([, drawnIn]) => drawnIn === color)?.[0] ?? '')
 }
+
+const yellow = ($: Dollar, clock: Clock) => figure($, clock, '#e5b400')
+const blue = ($: Dollar, clock: Clock) => figure($, clock, '#3b82f6')
 
 const held = (title: string, id: string) => ({ title, cwd: `${ROOT}\\repoB`, link: `claude://claude.ai/epitaxy/${id}` })
 
@@ -2460,4 +2587,194 @@ test('an answer that names no session leaves no question', async ($, on) => {
   const clock = await start($, on, [OTHER], newHost({ quiet: true, self: { title: 'No id' } }))
   await wrapUp($, { ask: 'Install it?' })
   expect(await yellow($, clock)).toBe('')
+})
+
+const DONE = 'finished:local_me'
+
+/** A split pane as get_window_layout spells it; one that holds no session has no id. */
+const pane = (id: string, focused = false) => ({ kind: id ? 'session' : 'page', ...(id ? { session_id: id } : {}), focused })
+
+/** The app's windows: the main one's panes, then those of each pop-out window. */
+const windows = (main: unknown[], ...popouts: unknown[][]) => ({
+  main_window: { tab: 'code', panes: main },
+  popout_windows: { sessions: [], windows: popouts.map(panes => ({ panes })) },
+})
+
+/** This session beside another, which is the one the person is in. */
+const ASIDE = windows([pane('x', true), pane('local_me')])
+/** The same two, the person in this one. */
+const HERE = windows([pane('x'), pane('local_me', true)])
+
+/** A session the pill always draws, so a missing blue is seen. */
+const WAITS = { sessionId: 'w', title: 'Waits', state: 'needs_input' }
+const IDLE = { ...SELF, state: 'idle' }
+
+const finish = ($: Dollar, more: Record<string, unknown> = {}) =>
+  $.turn.complete({ answer: 'Done.', durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer', ...more } as never)
+
+test('a session that finishes in a pane beside the one I am in counts as finished, until I go to it', async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, self: IDLE, layout: ASIDE })
+  const clock = await start($, on, [WAITS], host)
+  expect(await blue($, clock)).toBe('')
+  // With no such session, the windows are not asked for.
+  expect(host.layoutCalls).toBe(0)
+
+  await finish($)
+  expect(await blue($, clock)).toBe('● 1')
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['● 1', '● 1'], 1, 1)).toEqual(['Finished, not read yet', 'repoA · Asks here'])
+  await ui.unmount()
+
+  host.layout = HERE
+  expect(await blue($, clock)).toBe('')
+  // Read once is read for good: going back to the other pane does not bring it back.
+  host.layout = ASIDE
+  expect(await blue($, clock)).toBe('')
+})
+
+for (const [name, layout] of [
+  ['in the pane I am in', HERE],
+  ['in the pane I am in, in a window of its own', windows([pane('x', true)], [pane('local_me', true), pane('y')])],
+  // The app marks such a session unread by itself.
+  ['in no pane', windows([pane('x', true), pane('')])],
+  ['in windows the app cannot name', undefined],
+  ['in windows of another shape', { main_window: { panes: 3 }, popout_windows: null }],
+  ['in panes of another shape', { main_window: { panes: [null, 'local_me'] } }],
+] as const) {
+  test(`a session that finishes ${name} is not counted`, async ($, on) => {
+    fakeTurns(on)
+    const host = newHost({ quiet: true, self: IDLE, layout })
+    const clock = await start($, on, [WAITS], host)
+    await finish($)
+    host.layout = ASIDE
+    expect(await blue($, clock)).toBe('')
+  })
+}
+
+test('a session that finishes beside another in a pop-out window is counted', async ($, on) => {
+  fakeTurns(on)
+  const layout = windows([pane('x', true)], [pane('y', true)], [pane('z', true), pane('local_me')])
+  const clock = await start($, on, [WAITS], newHost({ quiet: true, self: IDLE, layout }))
+  await finish($)
+  expect(await blue($, clock)).toBe('● 1')
+})
+
+test('a session that finishes beside another is counted when the app lists no pop-out window', async ($, on) => {
+  fakeTurns(on)
+  const layout = { main_window: { panes: [pane('x', true), pane('local_me')] }, popout_windows: { sessions: [] } }
+  const clock = await start($, on, [WAITS], newHost({ quiet: true, self: IDLE, layout }))
+  await finish($)
+  expect(await blue($, clock)).toBe('● 1')
+})
+
+test('the turn that ends still answers, whatever the app says', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [WAITS], newHost({ quiet: true }))
+  expect(await finish($)).toEqual(expect.objectContaining({ text: 'Done.' }))
+  expect(await blue($, clock)).toBe('')
+})
+
+test("a subagent's end finishes nothing", async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [WAITS], newHost({ quiet: true, self: IDLE, layout: ASIDE }))
+  await finish($, { agentId: 'a1' })
+  expect(await blue($, clock)).toBe('')
+})
+
+test('a prompt of mine reads the session, one that is not mine does not', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [WAITS], newHost({ quiet: true, self: IDLE, layout: ASIDE }))
+  await finish($)
+  await say($, 'task-notification')
+  expect(await blue($, clock)).toBe('● 1')
+  await say($, 'composer')
+  expect(await blue($, clock)).toBe('')
+})
+
+test('a session I am in when its next turn ends is no longer counted', async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, self: IDLE, layout: ASIDE })
+  const clock = await start($, on, [WAITS], host)
+  await finish($)
+  host.layout = HERE
+  await finish($)
+  host.layout = ASIDE
+  expect(await blue($, clock)).toBe('')
+})
+
+test('a session that finished on a question waits, and is not counted twice', async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [OTHER], newHost({ quiet: true, self: IDLE, layout: ASIDE }))
+  await wrapUp($, { ask: 'Install it?' })
+  await finish($)
+  expect(await yellow($, clock)).toBe('● 1')
+  expect(await blue($, clock)).toBe('● 1')
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  expect(await listOf(ui, ['● 1', '● 1'], 1, 1)).toEqual(['Finished, not read yet', 'Other'])
+  await ui.unmount()
+})
+
+test('a session that finished and works again in the background is not counted as finished', async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, self: SELF, layout: ASIDE })
+  const clock = await start($, on, [WAITS], host)
+  await finish($)
+  expect(await blue($, clock)).toBe('')
+  // The work over, nobody has looked at it yet.
+  host.self = IDLE
+  expect(await blue($, clock)).toBe('● 1')
+})
+
+test('a session the app no longer describes costs the other counters nothing', async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, self: IDLE, layout: ASIDE })
+  const clock = await start($, on, [WAITS], host)
+  await finish($)
+  expect(await blue($, clock)).toBe('● 1')
+  host.self = undefined
+  expect(await blue($, clock)).toBe('')
+  expect(await yellow($, clock)).toBe('● 1')
+})
+
+test('the sessions that finished in a pane are counted from every other one', async ($, on) => {
+  const row = (id: string, state: string) => ({ sessionId: id, title: id, cwd: '', state, link: '' })
+  const rows = [row('seen', 'idle'), row('dot', 'unread'), row('busy', 'working'), row('lost', 'failed'), row('in', 'idle'), row('never', 'idle')]
+  const store = Object.fromEntries(['seen', 'dot', 'busy', 'lost', 'in', 'gone'].map(id => [`finished:${id}`, true]))
+  const layout = windows([pane('in', true), pane('seen')])
+  await start($, on, rows, newHost({ quiet: true, self: IDLE, store, layout }))
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  // `busy` works, `lost` failed, I am in `in`, `never` left nothing, `gone` is not listed.
+  expect(await texts(ui, 2)).toEqual(['● 2', '● 1'])
+  expect(await listOf(ui, ['● 2', '● 1'], 0, 2)).toEqual(['Finished, not read yet', 'seen', 'dot'])
+  await ui.unmount()
+})
+
+test('a session of no list that finished costs no look at the windows', async ($, on) => {
+  const host = newHost({ quiet: true, self: IDLE, store: { 'finished:gone': true }, layout: ASIDE })
+  const clock = await start($, on, [WAITS], host)
+  expect(await blue($, clock)).toBe('')
+  expect(host.layoutCalls).toBe(0)
+})
+
+test('windows that cannot be read leave a finished session counted', async ($, on) => {
+  const clock = await start($, on, [WAITS], newHost({ quiet: true, self: IDLE, store: { [DONE]: true } }))
+  expect(await blue($, clock)).toBe('● 1')
+})
+
+test('with the finished counter off, the windows are never asked for', { options: { showUnread: false } }, async ($, on) => {
+  fakeTurns(on)
+  const host = newHost({ quiet: true, self: IDLE, store: { [DONE]: true }, layout: ASIDE })
+  const clock = await start($, on, [WAITS], host)
+  await finish($)
+  expect(await blue($, clock)).toBe('')
+  expect(host.layoutCalls).toBe(0)
+})
+
+test('with the waiting counter off, a session that asked and finished counts as finished', { options: { showWaiting: false } }, async ($, on) => {
+  fakeTurns(on)
+  const clock = await start($, on, [{ state: 'working' }], newHost({ quiet: true, self: IDLE, layout: ASIDE }))
+  await wrapUp($, { ask: 'Install it?' })
+  await finish($)
+  expect(await blue($, clock)).toBe('● 1')
 })

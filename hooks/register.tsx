@@ -15,6 +15,8 @@ const branches = atom({ plugin: 'session-dots', key: 'branches' } as const, null
 const failures = atom({ plugin: 'session-dots', key: 'failures' } as const, 0)
 
 const SERVER = 'ccd_session_mgmt'
+/** The app's server that knows its windows, and which session each pane of them shows. */
+const WINDOWS = 'ccd_window'
 /** In the store the sessions share: when the last scan started, whoever made it. */
 const SCAN_STARTED = 'scan-started'
 /** In the store the sessions share: what the last finished scan found. */
@@ -26,6 +28,12 @@ const SCAN_SETTINGS = 'scan-settings'
  * turn on a question nobody has answered yet, with what a list needs to name it (`Asker`).
  */
 const QUESTION = 'question:'
+/**
+ * In the store the sessions share: `finished:<session id>`, for each session whose turn ended
+ * in a pane the person was not in, until they go to it. The app takes a session it shows in
+ * any pane as read, and never gives it the blue dot.
+ */
+const FINISHED = 'finished:'
 /** The app's tool that ends a turn: its `ask` is the question the box under the answer shows. */
 const WRAP_UP = 'mcp__ccd_turn__wrap_up'
 /** Who sends a prompt that is not the person's, and so answers no question. */
@@ -86,13 +94,25 @@ type Row = {
 /** What the store keeps of a session that asked. */
 type Asker = { title: string; cwd: string; link: string }
 
+/** The state a session counts under, from the one the app gives it. */
+function stateOf(id: string, state: string, asking: ReadonlySet<string>, finished: ReadonlySet<string>): string {
+  if (asking.has(id)) return 'needs_input'
+  return state === 'idle' && finished.has(id) ? 'unread' : state
+}
+
 /**
  * Counts the sidebar dots in the JSON array list_sessions answers, and keeps the rows. A
  * session in `asking` counts as waiting whatever its dot: the app draws a question that
- * ends a turn like any finished turn, blue and then nothing once it was read. `own` is this
- * session when it asked: the app leaves it out of its answer.
+ * ends a turn like any finished turn, blue and then nothing once it was read. One in
+ * `finished` counts as unread where the app shows no dot. `own` is this session when it asked
+ * or finished: the app leaves it out of its answer.
  */
-export function tally(text: string, asking: ReadonlySet<string>, own: SessionRef | null): Counts {
+export function tally(
+  text: string,
+  asking: ReadonlySet<string>,
+  finished: ReadonlySet<string>,
+  own: SessionRef | null,
+): Counts {
   const parsed: unknown = JSON.parse(text)
   if (!Array.isArray(parsed)) {
     return { needsInput: 0, unread: 0, error: 'unexpected answer' }
@@ -103,7 +123,7 @@ export function tally(text: string, asking: ReadonlySet<string>, own: SessionRef
   const rows: SessionRef[] = []
   for (const row of parsed as Row[]) {
     if (row.isArchived) continue
-    const state = asking.has(row.sessionId ?? '') ? 'needs_input' : (row.state ?? '')
+    const state = stateOf(row.sessionId ?? '', row.state ?? '', asking, finished)
     if (state === 'needs_input') needsInput += 1
     else if (state === 'unread') unread += 1
     else if (state === 'working') working += 1
@@ -120,7 +140,8 @@ export function tally(text: string, asking: ReadonlySet<string>, own: SessionRef
     }
   }
   if (own && !rows.some(row => row.id === own.id)) {
-    needsInput += 1
+    if (own.state === 'needs_input') needsInput += 1
+    else unread += 1
     rows.push(own)
   }
   return { needsInput, unread, working, rows, error: null }
@@ -518,40 +539,108 @@ export function opener(platform: Platform, link: string): string[] {
   return [platform === 'mac' ? 'open' : 'xdg-open', link]
 }
 
-/** The JSON one of the app's session tools answers, or undefined when it failed. */
-async function sessionsAnswer($: EngineInterface, tool: string, args: Record<string, unknown>): Promise<string | undefined> {
-  const result = await $.mcp.call(SERVER, tool, args)
+/** The JSON one of the app's tools answers, or undefined when it failed. */
+async function appAnswer(
+  $: EngineInterface,
+  server: string,
+  tool: string,
+  args: Record<string, unknown>,
+): Promise<string | undefined> {
+  const result = await $.mcp.call(server, tool, args)
   const block = result.content.find(c => c.type === 'text')
   return !result.isError && block?.type === 'text' ? block.text : undefined
 }
 
 /** The session the mod runs in, as the app knows it; fails where the app cannot say. */
-async function thisSession($: EngineInterface): Promise<Asker & { id: string }> {
-  const row = JSON.parse((await sessionsAnswer($, 'get_session', { session_id: 'self' })) ?? '') as Row
+async function thisSession($: EngineInterface): Promise<{ id: string; state: string; asker: Asker }> {
+  const row = JSON.parse((await appAnswer($, SERVER, 'get_session', { session_id: 'self' })) ?? '') as Row
   if (!row.sessionId) throw new Error('the app names no session')
-  return { id: row.sessionId, title: row.title ?? '', cwd: row.cwd ?? '', link: row.link ?? '' }
+  const asker = { title: row.title ?? '', cwd: row.cwd ?? '', link: row.link ?? '' }
+  return { id: row.sessionId, state: row.state ?? '', asker }
+}
+
+/** One pane of a window, as get_window_layout spells it; no session in a page's. */
+type Pane = { session_id?: string; focused?: boolean }
+type Panes = { panes: Pane[] }
+
+/**
+ * The sessions in the panes of the app's windows, and of those the ones in the pane the
+ * person is in, one a window; fails where the app cannot say.
+ */
+async function sessionsInPanes($: EngineInterface): Promise<{ shown: Set<string>; active: Set<string> }> {
+  const layout = JSON.parse((await appAnswer($, WINDOWS, 'get_window_layout', {})) ?? '') as {
+    main_window: Panes
+    popout_windows: { windows?: Panes[] }
+  }
+  const panes = [layout.main_window, ...(layout.popout_windows.windows ?? [])].flatMap(w => w.panes)
+  const ids = (among: Pane[]) => new Set(among.flatMap(pane => pane.session_id ?? []))
+  return { shown: ids(panes), active: ids(panes.filter(pane => pane.focused)) }
 }
 
 /** The id of the session the mod runs in, '' until it was needed. */
 type Me = { id: string }
 
-/** The sessions whose question waits, and this session's own row when it is one of them. */
-async function questions($: EngineInterface, me: Me): Promise<{ asking: Set<string>; own: SessionRef | null }> {
-  // Without the store no question is known, and every session keeps the dot the app gives it.
-  const keys = (await $.store.keys().catch(() => [])).filter(key => key.startsWith(QUESTION))
-  const asking = new Set(keys.map(key => key.slice(QUESTION.length)))
-  if (asking.size === 0) return { asking, own: null }
+/** What the sessions left in the store, and this session's own row when it is to be counted. */
+type Notes = { asking: Set<string>; finished: Set<string>; own: SessionRef | null }
+
+/**
+ * The sessions whose question waits, and those that finished in a pane the person has not
+ * gone to since; `listed` is what list_sessions answered. A counter that is turned off has
+ * none: each session then keeps the dot the app gives it.
+ */
+async function notes($: EngineInterface, me: Me, s: Settings, listed: string): Promise<Notes> {
+  // Without the store nothing is known, and every session keeps the dot the app gives it.
+  const keys = await $.store.keys().catch(() => [])
+  const left = (prefix: string, isShown: boolean) =>
+    new Set(isShown ? keys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)) : [])
+  const asking = left(QUESTION, s.show.waiting)
+  let finished = left(FINISHED, s.show.unread)
+  if (asking.size + finished.size === 0) return { asking, finished, own: null }
   me.id ||= await thisSession($).then(self => self.id, () => '')
-  const asker = (await $.store.get(QUESTION + me.id)) as Asker | undefined
-  // No branch and no PR: this session is tied to neither, question or not.
-  return { asking, own: asker ? { ...asker, id: me.id, branch: '', prNumber: 0, state: 'needs_input' } : null }
+  // One archived since, or of the app's other profile, is not worth a look at the windows.
+  finished = await unseen($, new Set([...finished].filter(id => id === me.id || listed.includes(id))))
+  return { asking, finished, own: await ownRow($, me, asking, finished) }
+}
+
+/** The sessions of `finished` the person has not gone to; the others are read, for good. */
+async function unseen($: EngineInterface, finished: Set<string>): Promise<Set<string>> {
+  if (finished.size === 0) return finished
+  const active = await sessionsInPanes($).then(panes => panes.active, () => new Set<string>())
+  for (const id of finished) {
+    if (!active.has(id)) continue
+    finished.delete(id)
+    await $.store.delete(FINISHED + id)
+  }
+  return finished
+}
+
+/** This session's own row, which the app leaves out of its list, when it asked or finished. */
+async function ownRow($: EngineInterface, me: Me, asking: Set<string>, finished: Set<string>): Promise<SessionRef | null> {
+  // No branch and no PR: this session is tied to neither.
+  const row = (asker: Asker, state: string) => ({ ...asker, id: me.id, branch: '', prNumber: 0, state })
+  if (asking.has(me.id)) {
+    const asker = (await $.store.get(QUESTION + me.id)) as Asker | undefined
+    return asker ? row(asker, 'needs_input') : null
+  }
+  if (!finished.has(me.id)) return null
+  // It may be at work again, in the background.
+  const self = await thisSession($).catch(() => null)
+  return self?.state === 'idle' ? row(self.asker, 'unread') : null
 }
 
 /** Leaves this session's question for every session to count. */
 async function ask($: EngineInterface, me: Me): Promise<void> {
-  const { id, ...asker } = await thisSession($)
+  const { id, asker } = await thisSession($)
   me.id = id
   await $.store.set(QUESTION + id, asker)
+}
+
+/** Leaves word that this session finished, when it is in a pane and the person in another. */
+async function finish($: EngineInterface, me: Me): Promise<void> {
+  me.id ||= (await thisSession($)).id
+  const { shown, active } = await sessionsInPanes($)
+  if (shown.has(me.id) && !active.has(me.id)) await $.store.set(FINISHED + me.id, true)
+  else await $.store.delete(FINISHED + me.id)
 }
 
 /** Takes this session's question back: it was answered, or the last turn asked none. */
@@ -573,13 +662,12 @@ export const register: Register = (on, options) => {
     const poll = async () => {
       let value: Counts
       try {
-        const text = await sessionsAnswer($, 'list_sessions', { limit: 200 })
+        const text = await appAnswer($, SERVER, 'list_sessions', { limit: 200 })
         if (text === undefined) {
           value = { needsInput: 0, unread: 0, error: 'list_sessions failed' }
         } else {
-          // With the waiting counter off, each session keeps the dot the app gives it.
-          const { asking, own } = settings.show.waiting ? await questions($, me) : { asking: new Set<string>(), own: null }
-          value = tally(text, asking, own)
+          const { asking, finished, own } = await notes($, me, settings, text)
+          value = tally(text, asking, finished, own)
         }
       } catch (err) {
         value = { needsInput: 0, unread: 0, error: String(err) }
@@ -630,7 +718,8 @@ export const register: Register = (on, options) => {
     const entered = await next(e)
     if (entered.drop !== undefined || e.isMeta || NOT_THE_PERSON.includes(e.origin.kind)) return entered
     queued = e.turnId === undefined ? null : e.text
-    await settle($, me).catch(() => undefined)
+    // It is read too, whatever it finished.
+    await settle($, me).then(() => $.store.delete(FINISHED + me.id)).catch(() => undefined)
     return entered
   })
 
@@ -640,6 +729,13 @@ export const register: Register = (on, options) => {
     queued = null
     await settle($, me).catch(() => undefined)
     return started
+  })
+
+  // The app takes a session it shows as read, even in a pane beside the one the person is in.
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined && settings.show.unread) await finish($, me).catch(() => undefined)
+    return done
   })
 
   // A pill the app gave up on stays dead under its key until the mod is loaded again, even when

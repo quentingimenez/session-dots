@@ -16,6 +16,10 @@ a finished turn: blue, then nothing once it was read. The mod keeps such a sessi
 you write in it again, this session included. Closing the box without an answer does not count
 as one: the mod cannot see it. A session has to run the mod for its questions to be known.
 
+The app also takes a session it shows in any pane of a split view as read: one that finishes
+beside the pane you are in gets no blue dot. The mod counts it as blue until you go to its pane
+or write in it. Panes are looked at every `pollSeconds`, so a shorter visit can be missed.
+
 Hover a counter to list what it counts, click a line to open its session. A counter at zero is
 hidden, and a `?` means its source could not be read.
 
