@@ -112,7 +112,8 @@ The mouse wheel does not scroll it: the app does not pass the wheel on to a mod.
 
 ## Settings
 
-Change them in `/config`. The ones most likely to matter to you:
+Change them in `/config`, or ask Claude: the mod comes with a [skill](skills/configure/SKILL.md) that
+tells it where the settings are and how to write them. The ones most likely to matter to you:
 
 | To | Set |
 | --- | --- |
@@ -184,8 +185,12 @@ All of them, by subject:
 
 </details>
 
-A value the mod cannot read (a color that is neither a hex color nor one word, a number out
-of its range, a symbol of five characters) falls back to its default or to the nearest bound.
+A value the mod cannot read (a color that is neither a hex color nor one word, a symbol of five
+characters, a word that is not one of a setting's choices) falls back to its default.
+
+> [!WARNING]
+> If you edit `settings.json` by hand, a number out of its range or a value of the wrong type, such as
+> `"2"` for `2`, keeps the whole mod from loading: every counter disappears until it is corrected.
 
 ## GitHub quota
 
@@ -293,8 +298,9 @@ npm run verify
 ```
 
 It validates the mod and runs its tests with the Claude Code version named in `package.json`,
-fetched through `npx`, then runs the tests of `npm run reload` with `node --test`. CI runs the
-same command on every pull request, on Windows, Linux and macOS.
+fetched through `npx`, then runs the tests of `npm run reload` and those that hold this page and the
+skill to the settings, with `node --test`. CI runs the same command on every pull request, on Windows,
+Linux and macOS.
 
 | Path | What it holds |
 | --- | --- |
@@ -302,6 +308,7 @@ same command on every pull request, on Windows, Linux and macOS.
 | [`hooks/pill.tsx`](hooks/pill.tsx) | Draws the counters and their lists |
 | [`hooks/pill-model.ts`](hooks/pill-model.ts) | What is drawn and where the pointer lands on it, as plain functions |
 | [`hooks/settings.ts`](hooks/settings.ts) | Checks the settings that [`plugin.json`](.claude-plugin/plugin.json) declares |
+| [`skills/configure/SKILL.md`](skills/configure/SKILL.md) | Tells an agent how to read and change the settings |
 | [`scripts/reload.mjs`](scripts/reload.mjs) | `npm run reload` |
 
 ## License
