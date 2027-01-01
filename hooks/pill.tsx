@@ -3,7 +3,7 @@
 
 import type { ClientModule } from 'claude-code'
 
-import { GAP, LIST_PAD, layout, lineAt, nextHover, pressTarget } from './pill-model'
+import { GAP, LIST_PAD, cells, layout, lineAt, nextHover, pressTarget } from './pill-model'
 import type { PillProps, PillState } from './pill-model'
 
 /** U+2800, the empty braille cell: one blank cell that is no space, so it takes the pointer. */
@@ -35,17 +35,43 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
 
   const { list } = layout(props, hovered)
 
+  // The pointer comes in cells of one digit's width, and the model counts one cell per
+  // character, but a symbol such as "⎇" or BLANK is drawn wider than that. Each word gets
+  // a box of the cells the model counts, and so does the list, so what is drawn stays
+  // where the model looks for it. The blank after a word shares its box and is cut first,
+  // so a wide symbol is drawn whole.
+  const draw = (text: string, style: { color: string; dimColor: boolean; underline: boolean }) =>
+    text.split(' ').map((word, i, words) => {
+      const isLast = i === words.length - 1
+      return (
+        <Box width={cells(word) + (isLast ? 0 : 1)} flexShrink={0} flexDirection="row">
+          <Box flexShrink={0}>
+            <Text {...style}>{word}</Text>
+          </Box>
+          {!isLast && (
+            <Text {...style} wrap="clip">
+              {BLANK}
+            </Text>
+          )}
+        </Box>
+      )
+    })
+
   return (
     <Box flexDirection="column" alignItems="flex-end">
       {list && (
-        <Box flexDirection="column" backgroundColor={props.listBackground}>
+        <Box key="list" width={list.width} flexDirection="column" backgroundColor={props.listBackground}>
           <Box paddingX={LIST_PAD}>
-            <Text dimColor>{list.title}</Text>
+            <Text dimColor wrap="truncate-end">
+              {list.title}
+            </Text>
           </Box>
           {/* Each line keeps its own padding, so a lit line is lit edge to edge. */}
           {list.entries.map((entry, i) => (
             <Box paddingX={LIST_PAD} backgroundColor={i === row ? props.listHighlight : undefined}>
-              <Text dimColor={entry.sessionId === '' && i !== row}>{entry.label}</Text>
+              <Text dimColor={entry.sessionId === '' && i !== row} wrap="truncate-end">
+                {entry.label}
+              </Text>
             </Box>
           ))}
         </Box>
@@ -54,10 +80,16 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
           character, inside a Text too: the row draws each blank as BLANK instead. */}
       <Box flexDirection="row">
         {props.items.flatMap((item, i) => [
-          ...(i > 0 ? [<Text>{BLANK.repeat(GAP)}</Text>] : []),
-          <Text color={item.color} dimColor={item.isDim} underline={item.key === hovered}>
-            {item.text.replace(/ /g, BLANK)}
-          </Text>,
+          ...(i > 0
+            ? [
+                <Box width={GAP} flexShrink={0}>
+                  <Text>{BLANK.repeat(GAP)}</Text>
+                </Box>,
+              ]
+            : []),
+          <Box key={`counter-${item.key}`} flexDirection="row" flexShrink={0}>
+            {draw(item.text, { color: item.color, dimColor: item.isDim, underline: item.key === hovered })}
+          </Box>,
         ])}
       </Box>
     </Box>
