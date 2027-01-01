@@ -13,6 +13,7 @@ import {
   isIgnored,
   isOwnBranch,
   opener,
+  otherProfile,
   pillItems,
   retryDelay,
   scanPeriodMs,
@@ -186,6 +187,12 @@ type Host = {
   /** The links handed to the system, and the commands they were handed to. */
   opened: string[]
   openedWith: string[]
+  /** The app's own program as it was started, each time: its path, then what it was given. */
+  appRuns: string[][]
+  /** Where the program of the session is, for who looks for it among the processes. */
+  program?: string
+  /** How many times it was looked for. */
+  programCalls: number
   /** The folders listed for repositories, slashes forward. */
   listed: string[]
   /** Every `.git` looked for, slashes forward. */
@@ -346,6 +353,17 @@ function fakeHost(on: Parameters<TestBody>[1], host: Host) {
       host.opened.push(e.argv[1] ?? '')
       return ran('', 1)
     }
+    if (cmd === 'powershell.exe') {
+      if (system !== 'windows') return { deny: 'powershell.exe is no command of this system' }
+      host.programCalls += 1
+      // PowerShell prints what it is asked for, and ends the line as Windows does.
+      const isAsked = (e.argv[e.argv.indexOf('-Command') + 1] ?? '').includes('Win32_Process')
+      return isAsked && host.program !== undefined ? ran(`${host.program}\r\n`) : ran('')
+    }
+    if (cmd?.endsWith('claude-desktop.exe')) {
+      host.appRuns.push([...e.argv])
+      return ran('')
+    }
     if (cmd === 'gh' && host.ghMissing) return { deny: 'gh is not installed' }
     // The account is the same in every repository: asked outside them all.
     if (cmd === 'gh' && sub === 'api') {
@@ -501,6 +519,8 @@ const newHost = (more: Partial<Host> = {}): Host => ({
   gitCalls: [],
   opened: [],
   openedWith: [],
+  appRuns: [],
+  programCalls: 0,
   listed: [],
   probed: [],
   accountInit: [],
@@ -2399,6 +2419,87 @@ test('a link is handed to the command of the system', () => {
   expect(opener('mac', 'claude://x')).toEqual(['open', 'claude://x'])
   expect(opener('linux', 'claude://x')).toEqual(['xdg-open', 'claude://x'])
 })
+
+// ---------------------------------------------------------------------------------------
+// The app opened with a data folder of its own, for a second account.
+
+const LOCAL = `${HOME}\\AppData\\Local`
+const ROAMING = `${HOME}\\AppData\\Roaming`
+const SECOND = `${HOME}\\ClaudeProfiles\\second`
+/** The program of a session, where the app keeps it: in its data folder. */
+const programIn = (folder: string) => `${folder}\\claude-code\\2.1.358\\30b9c0b19dc4\\claude.exe`
+/** A session of the app whose data folder is `folder`. No variable the engine shows names it. */
+const sessionOf = (folder: string): Partial<Host> => ({
+  env: { USERPROFILE: HOME, OS: 'Windows_NT', LOCALAPPDATA: LOCAL, APPDATA: ROAMING },
+  program: programIn(folder),
+})
+
+test("an app with a data folder of its own is told from the usual one by its sessions' program", () => {
+  const folderOf = (program: string) => otherProfile(program, LOCAL, ROAMING)
+  expect(folderOf(programIn(SECOND))).toBe(SECOND)
+  // The folder nearest the program is the app's, whatever those above are called.
+  expect(folderOf(programIn('D:\\claude-code\\2\\mine'))).toBe('D:\\claude-code\\2\\mine')
+  // One kept beside the usual folder is not the usual one.
+  expect(folderOf(programIn(`${ROAMING}\\Claude-second`))).toBe(`${ROAMING}\\Claude-second`)
+  expect(folderOf(programIn(`${LOCAL}\\Claude-Data-2\\x`))).toBe(`${LOCAL}\\Claude-Data-2\\x`)
+})
+
+test('the usual data folder of the app, in each place Windows keeps it, is no other profile', () => {
+  const folderOf = (program: string) => otherProfile(program, LOCAL, ROAMING)
+  expect(folderOf(programIn(`${LOCAL}\\Claude-Data\\claude_pzs8sxrjxfjjc`))).toBe('')
+  expect(folderOf(programIn(`${LOCAL}\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Claude`))).toBe('')
+  expect(folderOf(programIn(`${ROAMING}\\Claude`))).toBe('')
+  // Windows tells no capital from a small letter.
+  expect(folderOf(programIn(`${ROAMING}\\Claude`).toLowerCase())).toBe('')
+})
+
+test('a program that is in no data folder of the app names no profile', () => {
+  const folderOf = (program: string) => otherProfile(program, LOCAL, ROAMING)
+  expect(folderOf('')).toBe('')
+  expect(folderOf(`${HOME}\\.local\\bin\\claude.exe`)).toBe('')
+  // Claude Code installed with npm.
+  expect(folderOf(`${ROAMING}\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe`)).toBe('')
+})
+
+test("a session of a second account is opened in that account's app, not through Windows", async ($, on) => {
+  const host = newHost(sessionOf(SECOND))
+  await start($, on, LINKED, host)
+
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 2)
+  await ui.post({ open: 'local_s1' })
+
+  await until(() => host.appRuns.length + host.opened.length > 0)
+  // The app takes what follows `--` for a link, as Windows itself hands it one.
+  expect(host.appRuns).toEqual([
+    [`${LOCAL}\\Microsoft\\WindowsApps\\claude-desktop.exe`, `--user-data-dir=${SECOND}`, '--', 'claude://claude.ai/epitaxy/local_s1'],
+  ])
+  // Windows hands every link to the usual app, where the session is not found.
+  expect(host.opened).toEqual([])
+  // The program does not change while the session runs: it is looked for once.
+  await ui.post({ open: 'local_s6' })
+  await until(() => host.appRuns.length > 1)
+  expect(host.appRuns[1]?.at(-1)).toBe('claude://claude.ai/epitaxy/local_s6')
+  expect(host.programCalls).toBe(1)
+  await ui.unmount()
+})
+
+for (const usual of [`${LOCAL}\\Claude-Data\\claude_pzs8sxrjxfjjc`, `${ROAMING}\\Claude`]) {
+  test(`a session of the usual account, its data in ${usual}, is still opened through Windows`, async ($, on) => {
+    const host = newHost(sessionOf(usual))
+    await start($, on, LINKED, host)
+
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    await texts(ui, 2)
+    await ui.post({ open: 'local_s1' })
+
+    await until(() => host.appRuns.length + host.opened.length > 0)
+    expect(host.opened).toEqual(['claude://claude.ai/epitaxy/local_s1'])
+    expect(host.openedWith).toEqual(['explorer.exe'])
+    expect(host.appRuns).toEqual([])
+    await ui.unmount()
+  })
+}
 
 for (const system of ['mac', 'linux'] as const) {
   test(`on ${system} the code folder is under HOME, and a session is opened by the system's own command`, async ($, on) => {

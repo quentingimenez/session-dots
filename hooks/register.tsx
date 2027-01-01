@@ -533,10 +533,60 @@ async function platform($: EngineInterface): Promise<Platform> {
   return unixOf((await $.process.run(['uname'])).stdout)
 }
 
+/**
+ * The data folder of the app a session runs in, when it is not the usual one: a second account
+ * is an app started with `--user-data-dir`. '' for the usual folder, or when it is not known.
+ *
+ * The app keeps the sessions' `program` in `<data folder>\claude-code\<version>\`. `local` and
+ * `roaming` are `LOCALAPPDATA` and `APPDATA`, where Windows keeps the usual folder.
+ */
+export function otherProfile(program: string, local: string, roaming: string): string {
+  const folder = /(.+)\\claude-code\\\d/.exec(program)?.[1] ?? ''
+  const lower = folder.toLowerCase()
+  const isUsual =
+    lower === `${roaming}\\Claude`.toLowerCase() ||
+    [`${local}\\Claude-Data\\`, `${local}\\Packages\\`].some(parent => lower.startsWith(parent.toLowerCase()))
+  return isUsual ? '' : folder
+}
+
 /** The command that hands a link to the system, which opens it in the app registered for it. */
 export function opener(platform: Platform, link: string): string[] {
   if (platform === 'windows') return ['explorer.exe', link]
   return [platform === 'mac' ? 'open' : 'xdg-open', link]
+}
+
+/**
+ * Prints the path of the session's own program: of the processes PowerShell was started by,
+ * the first the app keeps in its data folder. The engine shows a mod no variable that names it.
+ */
+const FIND_PROGRAM = [
+  '[Console]::OutputEncoding = [Text.Encoding]::UTF8',
+  '$id = $PID',
+  'foreach ($step in 1..8) {' +
+    " $process = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id);" +
+    " if ($process.ExecutablePath -match '\\\\claude-code\\\\\\d') { $process.ExecutablePath; break };" +
+    ' $id = $process.ParentProcessId }',
+].join('; ')
+
+/** The path of the session's program on Windows, '' until it was found. */
+type Program = { path: string }
+
+/**
+ * The command that opens a link in the app this session runs in. Windows hands every link to
+ * the app with the usual data folder, which does not hold the sessions of another account: an
+ * app with its own folder is started again with that folder, and the one already running there
+ * takes the link.
+ */
+async function openerHere($: EngineInterface, program: Program, link: string): Promise<string[]> {
+  const system = await platform($)
+  if (system !== 'windows') return opener(system, link)
+  program.path ||= (
+    await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', FIND_PROGRAM])
+  ).stdout
+  const local = (await $.env.get('LOCALAPPDATA')) ?? ''
+  const profile = otherProfile(program.path, local, (await $.env.get('APPDATA')) ?? '')
+  if (profile === '') return opener(system, link)
+  return [`${local}\\Microsoft\\WindowsApps\\claude-desktop.exe`, `--user-data-dir=${profile}`, '--', link]
 }
 
 /** The JSON one of the app's tools answers, or undefined when it failed. */
@@ -655,6 +705,7 @@ const opensWith = (turn: string, prompt: string) => `\n${turn}\n`.includes(`\n${
 export const register: Register = (on, options) => {
   const settings = settingsFrom(options)
   const me: Me = { id: '' }
+  const program: Program = { path: '' }
   /** The prompt the person typed while a turn ran, until a turn starts with it. */
   let queued: string | null = null
 
@@ -755,7 +806,7 @@ export const register: Register = (on, options) => {
     const rows = (await $.state.get(COUNTS)).value?.rows ?? []
     const row = rows.find(r => r.id === id)
     if (row && row.link.startsWith('claude://')) {
-      await $.process.run(opener(await platform($), row.link))
+      await $.process.run(await openerHere($, program, row.link))
     }
     return next(e)
   })
