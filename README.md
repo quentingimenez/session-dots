@@ -50,6 +50,9 @@ claude plugin install session-dots --marketplace quentingimenez/session-dots
 - The Claude desktop app, for the three session counters: they read its list of sessions, and
   a click opens a session through `explorer.exe` on Windows, `open` on macOS and `xdg-open`
   on Linux. Without the app, turn those three counters off: the two others work alone.
+  With a second account in an app of its own (`claude-desktop.exe --user-data-dir=<folder>`),
+  each app counts its own sessions, and on Windows a click opens them in that app, through
+  `claude-desktop.exe`. On macOS and Linux the link goes to the app the system picks.
 - `git`, and `gh` signed in to GitHub, for the branch and pull request counters. With both
   turned off neither is run.
 - Your repositories under one or several folders: `~/code`, or those you name.
@@ -182,6 +185,9 @@ The command finds the clone through `CLAUDE_CODE_PLUGIN_DIRS`, in the environmen
 `~/.claude/settings.json`. It discards nothing: a clone with local changes, or one that cannot
 fast-forward, stops it before a file moves. It cannot see the sessions: one that started before
 step 2 keeps its version until it restarts.
+
+One run is enough for several accounts: the sessions of every app that shares `~/.claude` watch
+the same clone.
 
 ## Development
 
