@@ -3,7 +3,7 @@
 
 import type { ClientModule } from 'claude-code'
 
-import { GAP, LIST_PAD, cells, layout, lineAt, nextHover, pressTarget } from './pill-model'
+import { BAR, CLOSED, GAP, LIST_PAD, cells, dragged, layout, moved, pressTarget, pressed } from './pill-model'
 import type { PillProps, PillState } from './pill-model'
 
 /** U+2800, the empty braille cell: one blank cell that is no space, so it takes the pointer. */
@@ -11,29 +11,44 @@ const BLANK = '⠀'
 
 const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
   const { Box, Text } = surface.elements
-  const hovered = surface.state?.hovered ?? null
-  const row = surface.state?.row ?? null
+  const state: PillState = surface.state ?? CLOSED
+  // What the next event starts from: a second one may come before the first was drawn.
+  let now = state
 
-  // Set on every call, so the listener reads this call's props and hover.
+  // Set on every call, so the listener reads this call's props and state.
   surface.onPointer(event => {
-    if (event.type === 'leave') {
-      if (hovered !== null || row !== null) surface.setState({ hovered: null, row: null })
+    const { x, y } = event
+    const row = event.fine?.y ?? y + 0.5
+    const set = (next: PillState) => {
+      if (JSON.stringify(next) === JSON.stringify(now)) return
+      now = next
+      surface.setState(next)
+    }
+    if ((now.grab ?? null) !== null) {
+      // Held, the bar follows the pointer past the list's edges too, until it is let go.
+      if (event.type === 'move' && event.button === 'left') set(dragged(props, now, row))
+      else if (event.type !== 'enter' && event.type !== 'leave') {
+        const { width, pillY } = layout(props, now)
+        const isOut = x < 0 || y < 0 || x >= width || y > pillY
+        set(isOut ? CLOSED : { ...now, grab: null })
+      }
       return
     }
+    if (event.type === 'leave') return set(CLOSED)
     if (event.type === 'down' && event.button === 'left') {
-      const id = pressTarget(props, hovered, event.x, event.y)
+      const id = pressTarget(props, now, x, y)
       if (id) surface.post({ open: id })
-      return
+      return set(pressed(props, now, x, y, row))
     }
-    if (event.type === 'move' || event.type === 'enter') {
-      const next = nextHover(props, hovered, event.x, event.y)
-      // The line is read in the list as it stands; a list that changes lights none yet.
-      const nextRow = next === hovered ? lineAt(props, hovered, event.x, event.y) : null
-      if (next !== hovered || nextRow !== row) surface.setState({ hovered: next, row: nextRow })
-    }
+    set(moved(props, now, x, y))
   })
 
-  const { list } = layout(props, hovered)
+  const { list } = layout(props, state)
+  const arrow = (glyph: string, left: number, y: number) => (
+    <Box paddingX={LIST_PAD} backgroundColor={state.row === y && left > 0 ? props.listHighlight : undefined}>
+      <Text dimColor={left === 0}>{left > 0 ? `${glyph} ${left}` : glyph}</Text>
+    </Box>
+  )
 
   // The pointer comes in cells of one digit's width, and the model counts one cell per
   // character, but a symbol such as "⎇" or BLANK is drawn wider than that. Each word gets
@@ -66,14 +81,28 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
               {list.title}
             </Text>
           </Box>
-          {/* Each line keeps its own padding, so a lit line is lit edge to edge. */}
-          {list.entries.map((entry, i) => (
-            <Box paddingX={LIST_PAD} backgroundColor={i === row ? props.listHighlight : undefined}>
-              <Text dimColor={entry.sessionId === '' && i !== row} wrap="truncate-end">
-                {entry.label}
-              </Text>
+          {list.bar && arrow('▲', list.above, 1)}
+          <Box flexDirection="row">
+            {/* Each line keeps its own padding, so a lit line is lit edge to edge. */}
+            <Box key="lines" width={list.width - (list.bar ? BAR : 0)} flexShrink={0} flexDirection="column">
+              {list.entries.map((entry, i) => {
+                const isLit = state.row === list.first + i
+                return (
+                  <Box paddingX={LIST_PAD} backgroundColor={isLit ? props.listHighlight : undefined}>
+                    <Text dimColor={entry.sessionId === '' && !isLit} wrap="truncate-end">
+                      {entry.label}
+                    </Text>
+                  </Box>
+                )
+              })}
             </Box>
-          ))}
+            {list.bar && (
+              <Box key="bar" width={BAR} height={list.entries.length} flexShrink={0} backgroundColor={props.listHighlight}>
+                <Box position="absolute" top={list.bar.thumb} left={0} width={BAR} height={list.bar.size} backgroundColor="inactive" />
+              </Box>
+            )}
+          </Box>
+          {list.bar && arrow('▼', list.below, list.first + list.entries.length)}
         </Box>
       )}
       {/* The desktop passes the pointer through layout gaps and through every space
@@ -88,7 +117,7 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
               ]
             : []),
           <Box key={`counter-${item.key}`} flexDirection="row" flexShrink={0}>
-            {draw(item.text, { color: item.color, dimColor: item.isDim, underline: item.key === hovered })}
+            {draw(item.text, { color: item.color, dimColor: item.isDim, underline: item.key === state.hovered })}
           </Box>,
         ])}
       </Box>

@@ -1024,6 +1024,347 @@ test('the line of the list under the pointer is highlighted, and it alone', asyn
   await ui.unmount()
 })
 
+/** Thirty sessions that wait: more than the 14 rows of CELL can list. */
+const MANY = Array.from({ length: 30 }, (_, i) => ({
+  sessionId: `local_m${i}`,
+  title: `Ask ${i}`,
+  cwd: 'C:\\elsewhere',
+  state: 'needs_input',
+  link: `claude://claude.ai/epitaxy/local_m${i}`,
+}))
+/** Lines `from` to `to` of their list, the last one left out. */
+const asks = (from: number, to: number) => MANY.slice(from, to).map(row => row.title)
+/** What the pill reads with that list open and `top` lines scrolled away: ten lines between two arrows. */
+const windowFrom = (top: number) => [
+  'Waiting for an answer',
+  top > 0 ? `▲ ${top}` : '▲',
+  ...asks(top, top + 10),
+  top < 20 ? `▼ ${20 - top}` : '▼',
+  '● 30',
+]
+// That list is 25 cells wide: its title, a cell of padding each side, and the two cells of its
+// bar. Its lines take rows 2 to 11, and the pill cells 21 to 24 of row 13.
+const UP = { x: 3, y: 1 }
+const DOWN = { x: 3, y: 12 }
+const BAR_X = 24
+const LEFT = { button: 'left' } as const
+
+const roomFor = (floatRows: number) => ({ ...CELL, props: { ...CELL.props, floatRows } })
+
+/** A pill of thirty waiting sessions, its list open. */
+async function long($: Dollar, on: On, host = newHost({ quiet: true }), cell: typeof CELL | ReturnType<typeof roomFor> = CELL) {
+  await start($, on, MANY, host)
+  const ui = await $.ui.mount({ ...cell, surface: 'desktop' })
+  await texts(ui, 1)
+  await ui.pointer({ type: 'move', x: 1, y: 0 })
+  return ui
+}
+
+/** The rows lit under the pointer; the track of the bar, drawn on the same color, holds no text. */
+const lit = async (ui: Ui) => (await drawnOn(ui, 'promptBorder')).filter(text => text !== '')
+
+/** The bar of the open list: its track, and the thumb in it. */
+async function bar(ui: Ui) {
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  const at = boxes.findIndex(b => b.key === 'bar')
+  return at < 0 ? null : { track: boxes[at]!.props, thumb: boxes[at + 1]!.props }
+}
+
+test('a list longer than the room above the prompt shows what fits, and how much is left', async ($, on) => {
+  const ui = await long($, on)
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  // The title, two arrows, ten lines and the pill: the 14 rows there are, and not one more.
+  expect(windowFrom(0).length).toBe(CELL.props.floatRows)
+  await ui.unmount()
+})
+
+test('a list that just fits is drawn whole, with no arrow and no bar', async ($, on) => {
+  const ui = await long($, on, newHost({ quiet: true }), roomFor(32))
+  expect(await shown(ui)).toEqual(['Waiting for an answer', ...asks(0, 30), '● 30'])
+  expect(await bar(ui)).toBe(null)
+  const list = (await ui.findAll({ type: 'Box', in: 'pill' })).find(b => b.key === 'list')
+  expect(list?.props.width).toBe(21 + 2)
+  await ui.unmount()
+})
+
+test('a list one row too long is cut', async ($, on) => {
+  const ui = await long($, on, newHost({ quiet: true }), roomFor(31.9))
+  expect(await shown(ui)).toEqual(['Waiting for an answer', '▲', ...asks(0, 27), '▼ 3', '● 30'])
+  await ui.unmount()
+})
+
+test('with next to no room, the list still shows a line, and its bar can be pulled', async ($, on) => {
+  const ui = await long($, on, newHost({ quiet: true }), roomFor(2))
+  expect(await shown(ui)).toEqual(['Waiting for an answer', '▲', 'Ask 0', '▼ 29', '● 30'])
+  // The thumb fills its one row: there is nowhere to pull it.
+  await ui.pointer({ type: 'down', x: BAR_X, y: 2, ...LEFT })
+  await ui.pointer({ type: 'move', x: BAR_X, y: 9, ...LEFT })
+  expect((await shown(ui))[2]).toBe('Ask 0')
+  await ui.unmount()
+})
+
+test('a list does not scroll while the pointer rests on an arrow', async ($, on) => {
+  const ui = await long($, on)
+  for (const arrow of [DOWN, UP]) {
+    await ui.pointer({ type: 'move', ...arrow })
+    await ui.advance(5_000)
+    expect(await shown(ui)).toEqual(windowFrom(0))
+  }
+  await ui.unmount()
+})
+
+test('a click on an arrow moves the list by a page, to its end and no further, and opens nothing', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const ui = await long($, on, host, roomFor(16))
+  // Sixteen rows hold twelve lines: two pages do not fall on the end.
+  const first = async () => (await shown(ui)).slice(1, 3)
+  for (const want of [['▲ 12', 'Ask 12'], ['▲ 18', 'Ask 18'], ['▲ 18', 'Ask 18']]) {
+    await ui.pointer({ type: 'down', x: 3, y: 14, ...LEFT })
+    await ui.pointer({ type: 'up', x: 3, y: 14, ...LEFT })
+    expect(await first()).toEqual(want)
+  }
+  for (const want of [['▲ 6', 'Ask 6'], ['▲', 'Ask 0'], ['▲', 'Ask 0']]) {
+    await ui.pointer({ type: 'down', ...UP, ...LEFT })
+    expect(await first()).toEqual(want)
+  }
+  await ui.pointer({ type: 'down', x: 3, y: 14, button: 'right' })
+  expect(await first()).toEqual(['▲', 'Ask 0'])
+  expect(host.opened).toEqual([])
+  await ui.unmount()
+})
+
+test('in a scrolled list, the line under the pointer is the one lit and the one opened', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const ui = await long($, on, host)
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  // The first line, the last one, and the last cell before the bar.
+  for (const [x, y, n] of [[3, 2, 10], [3, 11, 19], [22, 5, 13]] as const) {
+    await ui.pointer({ type: 'move', x, y })
+    expect(await lit(ui)).toEqual([`Ask ${n}`])
+    const before = host.opened.length
+    await ui.pointer({ type: 'down', x, y, ...LEFT })
+    await until(() => host.opened.length > before)
+    expect(host.opened.slice(before)).toEqual([`claude://claude.ai/epitaxy/local_m${n}`])
+    expect(await shown(ui)).toEqual(windowFrom(10))
+  }
+  await ui.unmount()
+})
+
+test('an arrow is lit under the pointer while it leads somewhere, and dim when it does not', async ($, on) => {
+  const ui = await long($, on)
+  const dim = async () =>
+    (await listTexts(ui)).filter(t => /^[▲▼]/.test(t.children.join(''))).map(t => t.props.dimColor)
+  expect(await dim()).toEqual([true, false])
+  await ui.pointer({ type: 'move', ...UP })
+  expect(await lit(ui)).toEqual([])
+  await ui.pointer({ type: 'move', ...DOWN })
+  expect(await lit(ui)).toEqual(['▼ 20'])
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  expect(await lit(ui)).toEqual(['▼ 10'])
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  expect(await dim()).toEqual([false, true])
+  expect(await lit(ui)).toEqual([])
+  await ui.unmount()
+})
+
+test('a list opened again starts at its top', async ($, on) => {
+  const ui = await long($, on)
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  await ui.pointer({ type: 'leave', x: 0, y: 0 })
+  expect(await shown(ui)).toEqual(['● 30'])
+  await ui.pointer({ type: 'move', x: 1, y: 0 })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.unmount()
+})
+
+test('going back to the counter of a scrolled list leaves it where it is', async ($, on) => {
+  const ui = await long($, on)
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  await ui.pointer({ type: 'move', x: 22, y: 13 })
+  expect(await shown(ui)).toEqual(windowFrom(10))
+  expect(await lit(ui)).toEqual([])
+  await ui.unmount()
+})
+
+test('the bar of a cut list says how much of it shows, and where', async ($, on) => {
+  const ui = await long($, on)
+  // Ten lines of thirty: a thumb of three rows, in a track beside the lines alone.
+  expect(await bar(ui)).toMatchObject({
+    track: { width: 2, height: 10, flexShrink: 0, backgroundColor: 'promptBorder' },
+    thumb: { position: 'absolute', top: 0, left: 0, width: 2, height: 3, backgroundColor: 'inactive' },
+  })
+  const boxes = await ui.findAll({ type: 'Box', in: 'pill' })
+  expect(boxes.find(b => b.key === 'list')?.props.width).toBe(25)
+  // The lines leave the bar its room.
+  expect(boxes[boxes.findIndex(b => b.key === 'lines')]?.props).toMatchObject({ width: 23, flexShrink: 0 })
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  expect((await bar(ui))?.thumb.top).toBe(3.5)
+  await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+  expect((await bar(ui))?.thumb.top).toBe(7)
+  await ui.unmount()
+})
+
+test('the bar held by its thumb scrolls the list, past its edges too, until it is let go', async ($, on) => {
+  const host = newHost({ quiet: true })
+  const ui = await long($, on, host)
+  const pull = (row: number, x = BAR_X) =>
+    ui.pointer({ type: 'move', x, y: Math.floor(row), fine: { x, y: row }, ...LEFT })
+  // Taken low on its thumb, the list does not jump.
+  await ui.pointer({ type: 'down', x: 23, y: 4, fine: { x: 23.5, y: 4.5 }, ...LEFT })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  // The thumb has seven rows to go for twenty lines.
+  await pull(8)
+  expect(await shown(ui)).toEqual(windowFrom(10))
+  await pull(6.25)
+  expect(await shown(ui)).toEqual(windowFrom(5))
+  // Over the lines, over the pill and off the region, the bar is still held, and no line is lit.
+  await pull(8, 3)
+  expect(await shown(ui)).toEqual(windowFrom(10))
+  expect(await lit(ui)).toEqual([])
+  await pull(13, 0)
+  expect(await shown(ui)).toEqual(windowFrom(20))
+  await pull(99, 99)
+  expect(await shown(ui)).toEqual(windowFrom(20))
+  await pull(-99, -99)
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.pointer({ type: 'leave', x: 3, y: 5 })
+  await ui.pointer({ type: 'enter', x: 3, y: 5 })
+  await pull(8)
+  expect(await shown(ui)).toEqual(windowFrom(10))
+
+  // Let go over the list, it stays there, and the pointer lights its lines again.
+  await ui.pointer({ type: 'up', x: BAR_X, y: 8, ...LEFT })
+  await ui.pointer({ type: 'move', x: 3, y: 3 })
+  expect(await shown(ui)).toEqual(windowFrom(10))
+  expect(await lit(ui)).toEqual(['Ask 11'])
+  expect(host.opened).toEqual([])
+  await ui.unmount()
+})
+
+test('the bar let go outside the pill closes the list, at each of its edges', async ($, on) => {
+  const ui = await long($, on)
+  for (const [x, y, isOpen] of [
+    [0, 0, true], [24, 13, true], [-1, 5, false], [25, 5, false], [5, -1, false], [5, 14, false],
+  ] as const) {
+    await ui.pointer({ type: 'leave', x: 0, y: 0 })
+    await ui.pointer({ type: 'move', x: 1, y: 0 })
+    await ui.pointer({ type: 'down', x: BAR_X, y: 3, ...LEFT })
+    await ui.pointer({ type: 'up', x, y, ...LEFT })
+    expect([x, y, (await shown(ui)).length > 1]).toEqual([x, y, isOpen])
+  }
+  await ui.unmount()
+})
+
+test('the bar is taken by its thumb wherever the thumb is, and nowhere else', async ($, on) => {
+  const ui = await long($, on)
+  // A page down, the thumb covers rows 5.5 to 8.5: both its ends, its middle, then past them.
+  for (const [row, top] of [[5.5, 10], [7, 10], [8.4, 10], [8.5, 14], [5.25, 5]] as const) {
+    await ui.pointer({ type: 'leave', x: 0, y: 0 })
+    await ui.pointer({ type: 'move', x: 1, y: 0 })
+    await ui.pointer({ type: 'down', ...DOWN, ...LEFT })
+    await ui.pointer({ type: 'down', x: BAR_X, y: Math.floor(row), fine: { x: BAR_X, y: row }, ...LEFT })
+    expect([row, await shown(ui)]).toEqual([row, windowFrom(top)])
+    await ui.pointer({ type: 'up', x: BAR_X, y: 5, ...LEFT })
+  }
+  await ui.unmount()
+})
+
+for (const [name, left, want, line] of [
+  ['gets short', 3, ['Waiting for an answer', ...asks(0, 3), '● 3', '● 1'], ['Ask 0']],
+  ['goes', 0, ['● 1'], []],
+] as const) {
+  test(`a list that ${name} while its bar is held lets go of it`, async ($, on) => {
+    const rows: unknown[] = [...MANY, DOTTED[3]]
+    const clock = await start($, on, rows, newHost({ quiet: true }))
+    const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+    await texts(ui, 2)
+    await ui.pointer({ type: 'move', x: 1, y: 0 })
+    await ui.pointer({ type: 'down', x: BAR_X, y: 2, ...LEFT })
+    rows.splice(left, MANY.length - left)
+    await clock.advance(5_000)
+    await ui.pointer({ type: 'move', x: BAR_X, y: 3, ...LEFT })
+    expect(await shown(ui)).toEqual([...want])
+    // The bar no longer held, a move lights a line again.
+    await ui.pointer({ type: 'move', x: 3, y: 1, ...LEFT })
+    expect(await lit(ui)).toEqual([...line])
+    await ui.unmount()
+  })
+}
+
+test('the title keeps the open list, and the free cells of the pill\'s row close it', async ($, on) => {
+  const ui = await long($, on)
+  await ui.pointer({ type: 'move', x: 3, y: 0 })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.pointer({ type: 'down', x: 3, y: 0, ...LEFT })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.pointer({ type: 'move', x: 20, y: 13 })
+  expect(await shown(ui)).toEqual(['● 30'])
+  await ui.unmount()
+})
+
+test('a line is lit from one edge of its list to the other, and not beside it', async ($, on) => {
+  await start($, on, DOTTED, newHost())
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  const pill = ['● 2', '● 1', '● 1', '⎇ 1', '↑ 1']
+  await settled(ui, pill)
+  // Grey's list is 14 cells wide, right-aligned over a pill of 19.
+  await ui.pointer({ type: 'move', x: 9, y: 0 })
+  expect((await shown(ui))[1]).toBe('repoA · Busy')
+  // With a button down, the app reports the pointer past the edges too.
+  for (const [x, isLit] of [[4, false], [5, true], [18, true], [19, false], [-1, false]] as const) {
+    await ui.pointer({ type: 'move', x, y: 1, button: 'right' })
+    expect([x, await lit(ui)]).toEqual([x, isLit ? ['repoA · Busy'] : []])
+  }
+  await ui.unmount()
+})
+
+test('a counter with no list is not underlined under the pointer', async ($, on) => {
+  await startBlind($, on)
+  const ui = await $.ui.mount({ ...CELL, surface: 'desktop' })
+  await texts(ui, 1)
+  await ui.pointer({ type: 'move', x: 0, y: 0 })
+  expect((await ui.findAll(Q)).map(t => t.props.underline)).not.toContain(true)
+  await ui.unmount()
+})
+
+test('a bar whose release was never heard is let go at the next move', async ($, on) => {
+  const ui = await long($, on)
+  await ui.pointer({ type: 'down', x: BAR_X, y: 3, ...LEFT })
+  await ui.pointer({ type: 'move', x: 3, y: 8 })
+  await ui.pointer({ type: 'move', x: 3, y: 9 })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  expect(await lit(ui)).toEqual(['Ask 7'])
+  await ui.unmount()
+})
+
+test('a press on the bar away from its thumb brings the thumb there, held by its middle', async ($, on) => {
+  const ui = await long($, on)
+  // The thumb covers rows 2 to 4: the row after it is the first one away from it.
+  await ui.pointer({ type: 'down', x: BAR_X, y: 5, ...LEFT })
+  expect(await shown(ui)).toEqual(windowFrom(6))
+  await ui.pointer({ type: 'move', x: BAR_X, y: 7, ...LEFT })
+  expect(await shown(ui)).toEqual(windowFrom(11))
+  await ui.pointer({ type: 'up', x: BAR_X, y: 7, ...LEFT })
+  // Above its thumb too.
+  await ui.pointer({ type: 'down', x: BAR_X, y: 2, ...LEFT })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.pointer({ type: 'up', x: BAR_X, y: 2, ...LEFT })
+  await ui.pointer({ type: 'down', x: BAR_X, y: 5, button: 'right' })
+  expect(await shown(ui)).toEqual(windowFrom(0))
+  await ui.unmount()
+})
+
+test('a bar pulled before the press was drawn is held all the same', async ($, on) => {
+  const ui = await long($, on)
+  await Promise.all([
+    ui.pointer({ type: 'down', x: BAR_X, y: 2, ...LEFT }),
+    ui.pointer({ type: 'move', x: BAR_X, y: 3, ...LEFT }),
+  ])
+  await ui.pointer({ type: 'move', x: BAR_X, y: 9, ...LEFT })
+  expect(await shown(ui)).toEqual(windowFrom(20))
+  await ui.unmount()
+})
+
 /** What another session's scan left in the store: two branches, none of them the fake host's. */
 const SHARED = {
   count: 2,
@@ -1198,8 +1539,10 @@ test('a poll that finds nothing new does not draw the pill again', async ($, on)
   await ui.unmount()
 })
 
-// A list of this many branches passes the size a drawing may have: hovering its counter
-// fails the pill for real, with the same `ui.fault` as a draw the app got no answer to.
+// A list of this many branches, in a window tall enough for them all, passes the size a
+// drawing may have: hovering its counter fails the pill for real, with the same `ui.fault` as
+// a draw the app got no answer to.
+const TALL = { ...CELL, props: { ...CELL.props, floatRows: 1_000 } }
 const HUGE = {
   ...SHARED,
   count: 900,
@@ -1225,7 +1568,7 @@ for (const surface of ['desktop', 'terminal'] as const) {
   test(`a pill whose drawing failed comes back by itself, later each time (${surface})`, async ($, on) => {
     const clock = await start($, on, [], newHost({ store: left(HUGE, NOW) }))
     await clock.settle()
-    const ui = await $.ui.mount({ ...CELL, surface })
+    const ui = await $.ui.mount({ ...TALL, surface })
     const fail = async (key: string) => {
       await ui.pointer({ type: 'move', x: 0, y: 0, in: key })
       expect(await alive(ui)).toBe(null)
@@ -1253,7 +1596,7 @@ for (const surface of ['desktop', 'terminal'] as const) {
 test('one stall that fails the pill in two windows counts as one failure', async ($, on) => {
   const clock = await start($, on, [], newHost({ store: left(HUGE, NOW) }))
   await clock.settle()
-  const windows = [await $.ui.mount({ ...CELL, surface: 'desktop' }), await $.ui.mount({ ...CELL, surface: 'desktop' })]
+  const windows = [await $.ui.mount({ ...TALL, surface: 'desktop' }), await $.ui.mount({ ...TALL, surface: 'desktop' })]
   for (const ui of windows) await ui.pointer({ type: 'move', x: 0, y: 0 })
   await clock.advance(5_000)
   const keys: string[] = []
