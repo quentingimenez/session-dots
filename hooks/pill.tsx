@@ -1,10 +1,11 @@
 // The pill's surface module: draws the counters and, while the pointer is on a
-// counter that has one, its hover list; a press on a line posts the session to open.
+// counter that has one, its hover list; a press on a line posts the session to open, and
+// whether it opens beside the others.
 
 import type { ClientModule } from 'claude-code'
 
 import {
-  BAR, CLOSED, GAP, LIST_PAD, REPO_GAP, cells, dragged, headingOf, layout, moved, pressTarget, pressed,
+  BAR, CLOSED, GAP, LIST_PAD, REPO_GAP, cells, dragged, headingOf, layout, moved, opensBy, pressTarget, pressed,
 } from './pill-model'
 import type { Entry, Line, PillProps, PillState } from './pill-model'
 
@@ -37,10 +38,11 @@ const Pill: ClientModule<PillProps, PillState> = (props, surface) => {
       return
     }
     if (event.type === 'leave') return set(CLOSED)
-    if (event.type === 'down' && event.button === 'left') {
+    if (event.type === 'down') {
+      const opens = opensBy(props.clicks, event)
       const id = pressTarget(props, now, x, y)
-      if (id) surface.post({ open: id })
-      return set(pressed(props, now, x, y, row))
+      if (id && opens !== 'none') surface.post({ open: id, beside: opens === 'beside' })
+      if (event.button === 'left') return set(pressed(props, now, x, y, row))
     }
     set(moved(props, now, x, y))
   })

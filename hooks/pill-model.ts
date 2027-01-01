@@ -2,7 +2,7 @@
 // the hooks module, the Client module that draws the pill, and the tests.
 
 import type { BranchRef, PrRef, RepoRef, SessionRef } from '../types'
-import type { ListLayout } from './settings'
+import type { Clicks, ListLayout, OtherKey } from './settings'
 import type { Texts } from './texts'
 
 /** One line of a counter's hover list. */
@@ -32,6 +32,7 @@ export type PillProps = {
   items: PillItem[]
   /** Rows there are for the pill and its list above the prompt. */
   rows: number
+  clicks: Clicks
   listLayout: ListLayout
   listBackground: string
   listHighlight: string
@@ -235,6 +236,17 @@ export function pressTarget(props: PillProps, state: PillState, x: number, y: nu
     return ids.length === 1 ? ids[0] : null
   }
   return null
+}
+
+/** The button pressed, and the keys held with it; 'none' is no key, so never held. */
+export type Press = { button?: string } & { [key in OtherKey]?: boolean }
+
+/** Where a press of that button opens a session, by the settings; 'none' when it opens nothing. */
+export function opensBy(clicks: Clicks, press: Press): Clicks['middle'] {
+  if (press.button === 'middle') return clicks.middle
+  if (press.button !== 'left') return 'none'
+  if (!press[clicks.key]) return clicks.plain
+  return clicks.plain === 'beside' ? 'replace' : 'beside'
 }
 
 /** What the pointer's move to (x, y) makes of the state, the bar not being held. */

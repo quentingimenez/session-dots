@@ -16,6 +16,13 @@ export type Look = { color: string; glyph: string }
 /** How a hover list tells repositories apart: a column of their names, or a heading over the lines of each. */
 export type ListLayout = 'columns' | 'groups'
 
+/** Where a click opens a session: in place of another one, or in a pane of its own beside them. */
+export type Opens = 'replace' | 'beside'
+/** The key that makes a click do the other of the two. */
+export type OtherKey = 'ctrl' | 'alt' | 'shift' | 'none'
+/** What each click on a session does; the middle button may do nothing. */
+export type Clicks = { plain: Opens; key: OtherKey; middle: Opens | 'none' }
+
 export type Settings = {
   /** The code folders as set: one or more, separated by `;`. */
   codeRoot: string
@@ -36,6 +43,7 @@ export type Settings = {
   language: Language
   show: Record<Counter, boolean>
   look: Record<Counter, Look>
+  clicks: Clicks
   listLayout: ListLayout
   /** The hover list's background, and that of its line under the pointer. */
   listBackground: string
@@ -131,6 +139,11 @@ export function settingsFrom(options: PluginOptions): Settings {
       working: look('working'),
       branches: look('branches'),
       prs: look('prs'),
+    },
+    clicks: {
+      plain: choice(options.clickOpens, ['replace', 'beside'], 'replace'),
+      key: choice(options.otherClickKey, ['ctrl', 'alt', 'shift', 'none'], 'ctrl'),
+      middle: choice(options.middleClickOpens, ['replace', 'beside', 'none'], 'beside'),
     },
     listLayout: choice(options.listLayout, ['columns', 'groups'], 'columns'),
     // A grey veil over the theme's own ground: it lifts the list off a dark page as off a

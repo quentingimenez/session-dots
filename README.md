@@ -17,7 +17,9 @@
 </div>
 
 session-dots is a Claude Code mod that draws a small row of counters above the message box.
-Hover a counter to list what it counts, click a line to open its session.
+Hover a counter to list what it counts, click a line to open its session. Middle-click it, or hold
+Ctrl, to open it in a new pane of the split view, beside the sessions already there. Which click
+does what is a [setting](#settings).
 
 ## Install
 
@@ -56,6 +58,11 @@ The session counters read the app's list of sessions, and a click opens a sessio
 With a second account in an app of its own (`claude-desktop.exe --user-data-dir=<folder>`), each
 app counts its own sessions, and on Windows a click opens them in that app, through
 `claude-desktop.exe`. On macOS and Linux the link goes to the app the system picks.
+
+A session the main window already shows is gone to, whichever the click. Otherwise it takes the place
+of another (`replace`) or gets a new pane in the main window (`beside`). For a new pane the app may
+ask you to confirm first, unless the session you click from is in Auto or Bypass permissions mode.
+When it opens none, a message says so and nothing is replaced.
 
 </details>
 
@@ -112,6 +119,7 @@ Change them in `/config`. The ones most likely to matter to you:
 | Scan other folders than `~/code` | `codeRoot` to `~/work;~/oss` |
 | Find repositories sorted by owner, `~/code/org/repo` | `scanDepth` to `2` |
 | Count the branches you committed to with another address | `myEmails` to that address |
+| Have a plain click open a new pane | `clickOpens` to `beside`: Ctrl+click then replaces |
 | Hide a counter | `showWaiting`, `showUnread`, `showWorking`, `showBranches` or `showPrs` to off |
 | Have the lists in French | `language` to `fr` |
 
@@ -148,6 +156,17 @@ All of them, by subject:
 | `scanSeconds` | `60` | The shortest wait between two scans of the repositories, 10 at least |
 | `ghCallsPerHour` | `1000` | The most `gh` calls the scans may make in an hour. `0` sets no limit |
 | `pollSeconds` | `5` | How often the list of sessions is read, 1 at least |
+
+</details>
+
+<details>
+<summary><b>What a click does</b>: plain, with a key held, middle button</summary>
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `clickOpens` | `replace` | A plain click on a session. `replace`: it takes the place of another. `beside`: it gets a new pane in the split view |
+| `otherClickKey` | `ctrl` | The key to hold for a click to do the other of the two: `ctrl`, `alt`, `shift`, or `none`. On a Mac, where Ctrl+click is a right click, set `alt` or `shift` |
+| `middleClickOpens` | `beside` | A middle click on a session: `beside`, `replace`, or `none` for nothing |
 
 </details>
 
